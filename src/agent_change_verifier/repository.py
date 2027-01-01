@@ -64,13 +64,19 @@ def has_hidden_history(root: Path, base: str, head: str, found: str) -> bool:
     """base か head から found までの間で、浅いクローンの履歴が切れているか。
 
     切れた先に、より新しい共通の祖先が隠れている可能性がある。
+    ただし found が base か head 自身なら、それより新しい共通の祖先はありえない。
     """
     if not is_shallow(root):
         return False
+    sides = [
+        git(root, "rev-list", "--end-of-options", tip, f"^{found}", "--").split()
+        for tip in (base, head)
+    ]
+    if not all(sides):
+        return False
     path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "shallow")
     cut = set(Path(os.fsdecode(path).strip()).read_bytes().split())
-    between = git(root, "rev-list", "--end-of-options", base, head, f"^{found}").split()
-    return not cut.isdisjoint(between)
+    return any(not cut.isdisjoint(side) for side in sides)
 
 
 def merge_base(root: Path, base: str, head: str) -> str:

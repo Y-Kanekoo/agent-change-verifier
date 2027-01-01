@@ -207,10 +207,14 @@ def test_shallow_clone_explains_fetch_depth(
         assert FETCH_DEPTH in payload["error"]
 
 
+@pytest.mark.parametrize("named", [None, "origin/main", "origin/topic"])
 def test_shallow_clone_with_enough_history_is_compared(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, named: str | None
 ) -> None:
-    """浅いクローンでも、共通の祖先までの履歴がそろっていれば比較する。"""
+    """浅いクローンでも、共通の祖先までの履歴がそろっていれば比較する。
+
+    比較する参照やその SHA と同じ名前のファイルがあっても、パスと解釈しない。
+    """
     write(repo, "app.py", "x = 1\n")
     commit(repo)
     write(repo, "app.py", "x = 2\n")
@@ -224,11 +228,84 @@ def test_shallow_clone_with_enough_history_is_compared(
     clone = tmp_path / "clone"
     run(tmp_path, "clone", "-q", "--depth=2", "--no-single-branch", repo.as_uri(), str(clone))
     assert is_shallow(clone) is True
+    if named is not None:
+        write(clone, named, "")
+        write(clone, run(clone, "rev-parse", named), "")
+        assert merge_base(clone, "origin/main", "origin/topic") == shared
     monkeypatch.chdir(clone)
     args = ["check", "--base", "origin/main", "--head", "origin/topic", "--merge-base"]
     code, payload = check_json(capsys, *args)
     assert code == 0
     assert payload["comparison"]["base"] == shared
+
+
+@pytest.mark.parametrize("deletes_test", [False, True])
+def test_shallow_pull_request_merge_is_compared(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, deletes_test: bool
+) -> None:
+    """GitHub Actions の pull_request と同じく、PR のマージコミットだけを浅く取得した場合。
+
+    base が head の祖先なら、履歴が切れていても共通の祖先は base に決まる。
+    """
+    write(repo, "tests/test_1.py", TEST.format(1))
+    commit(repo)
+    run(repo, "branch", "-M", "main")
+    run(repo, "switch", "-qc", "topic")
+    write(repo, "app.py", "x = 1\n")
+    if deletes_test:
+        (repo / "tests/test_1.py").unlink()
+    commit(repo)
+    for number in range(3):
+        run(repo, "commit", "-q", "--allow-empty", "-m", f"topic の変更 {number}")
+    run(repo, "switch", "-q", "main")
+    write(repo, "tests/test_2.py", TEST.format(2))
+    base = commit(repo)
+    run(repo, "switch", "-q", "--detach", "main")
+    run(repo, "merge", "-q", "--no-ff", "-m", "PR のマージ", "topic")
+    run(repo, "update-ref", "refs/pull/1/merge", "HEAD")
+    clone = tmp_path / "clone"
+    run(tmp_path, "init", "-q", str(clone))
+    run(clone, "fetch", "-q", "--depth=2", repo.as_uri(), "refs/pull/1/merge")
+    run(clone, "switch", "-q", "--detach", "FETCH_HEAD")
+    # PR 側の履歴は途中で切れている。
+    assert run(clone, "rev-parse", "HEAD^2") in (clone / ".git/shallow").read_text()
+    monkeypatch.chdir(clone)
+    code, payload = check_json(capsys, "check", "--base", base, "--head", "HEAD", "--merge-base")
+    assert code == int(deletes_test)
+    assert payload["comparison"]["base"] == base
+    assert payload["changed_files"] == ["app.py", *["tests/test_1.py"] * deletes_test]
+
+
+def test_shallow_head_behind_base_is_compared(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """head が base の祖先なら、base 側の履歴が切れていても共通の祖先は head に決まる。"""
+    write(repo, "app.py", "x = 1\n")
+    commit(repo)
+    run(repo, "branch", "-M", "main")
+    run(repo, "switch", "-qc", "older")
+    for number in range(3):
+        run(repo, "commit", "-q", "--allow-empty", "-m", f"older の変更 {number}")
+    run(repo, "switch", "-q", "main")
+    write(repo, "app.py", "x = 2\n")
+    head = commit(repo)
+    run(repo, "branch", "topic")
+    run(repo, "merge", "-q", "--no-ff", "-m", "古い PR を取り込む", "older")
+    write(repo, "tests/test_1.py", TEST.format(1))
+    run(repo, "add", ".")
+    run(repo, "commit", "-q", "--amend", "--no-edit")
+    run(repo, "branch", "-q", "-D", "older")
+    clone = tmp_path / "clone"
+    run(tmp_path, "clone", "-q", "--depth=2", "--no-single-branch", repo.as_uri(), str(clone))
+    # base 側の履歴は途中で切れている。
+    cut = (clone / ".git/shallow").read_text()
+    assert run(clone, "rev-parse", "origin/main^2") in cut
+    monkeypatch.chdir(clone)
+    args = ["check", "--base", "origin/main", "--head", "origin/topic", "--merge-base"]
+    code, payload = check_json(capsys, *args)
+    assert code == 0
+    assert payload["comparison"]["base"] == head
+    assert payload["changed_files"] == []
 
 
 def test_shallow_clone_hiding_newer_base_is_an_error(
@@ -256,9 +333,11 @@ def test_shallow_clone_hiding_newer_base_is_an_error(
     clone = tmp_path / "clone"
     run(tmp_path, "clone", "-q", "--depth=3", "--no-single-branch", repo.as_uri(), str(clone))
     assert run(clone, "merge-base", "--all", "origin/main", "origin/topic") == older
-    with pytest.raises(VerificationError) as error:
-        merge_base(clone, "origin/main", "origin/topic")
-    assert error.value.args[0] == UNCERTAIN_BASE
+    # 履歴が base 側と head 側のどちらで切れていても同じ。
+    for base, head in (("origin/main", "origin/topic"), ("origin/topic", "origin/main")):
+        with pytest.raises(VerificationError) as error:
+            merge_base(clone, base, head)
+        assert error.value.args[0] == UNCERTAIN_BASE
     monkeypatch.chdir(clone)
     args[2], args[4] = "origin/main", "origin/topic"
     code, payload = check_json(capsys, *args)
