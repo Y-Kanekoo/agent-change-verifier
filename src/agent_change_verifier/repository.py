@@ -3,8 +3,9 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -39,14 +40,81 @@ BAD_WORKTREE = "作業ツリーを読み取れません（git add）"
 SYMLINK = "120000"
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except OSError:
+        return None
+
+
+def _path_env_value(env: Mapping[str, str] | None) -> str:
+    if env is None:
+        return os.environ.get("PATH", "")
+    if sys.platform == "win32":
+        for key, value in env.items():
+            if key.upper() == "PATH":
+                return value
+        return ""
+    return env.get("PATH", "")
+
+
+def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) -> str | None:
+    """PATH の絶対ディレクトリから、cwd と検査対象リポジトリを除いて git を解決する。"""
+    path_value = _path_env_value(env)
+    if not path_value:
+        return None
+    cwd_resolved = _safe_resolve(Path.cwd())
+    repo_resolved = _safe_resolve(repo)
+    repo_is_git = repo_resolved is not None and (repo_resolved / ".git").exists()
+
+    def is_excluded(target: Path) -> bool:
+        if cwd_resolved is not None and target == cwd_resolved:
+            return True
+        if repo_resolved is not None:
+            if target == repo_resolved:
+                return True
+            if repo_is_git and target.is_relative_to(repo_resolved):
+                return True
+        return False
+
+    is_win = sys.platform == "win32"
+    seen: set[str] = set()
+    for raw_entry in path_value.split(os.pathsep):
+        entry = raw_entry.strip('"') if is_win else raw_entry
+        if not entry:
+            continue
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        resolved_dir = _safe_resolve(directory)
+        if resolved_dir is None or is_excluded(resolved_dir):
+            continue
+        norm = os.path.normcase(str(resolved_dir))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        # ディレクトリ付きで shutil.which を呼ぶことで、Windows の os.curdir 自動挿入を回避する。
+        candidate = shutil.which(str(directory / "git"))
+        if candidate is None:
+            continue
+        resolved_candidate = _safe_resolve(Path(candidate))
+        if resolved_candidate is None or is_excluded(resolved_candidate.parent):
+            continue
+        return str(Path(candidate).absolute())
+    return None
+
+
 def run_git(
     root: Path, *args: str, env: dict[str, str] | None = None, data: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """Git を実行し、失敗しても例外にせず結果を返す。"""
-    command = ["git", "-C", str(root), *args]
+    executable = _resolve_git_executable(root, env)
+    if executable is None:
+        return subprocess.CompletedProcess(["git", "-C", str(root), *args], 128, b"", b"")
+    command = [executable, "-C", str(root), *args]
     try:
         return subprocess.run(command, capture_output=True, check=False, env=env, input=data)
-    except ValueError:
+    except (OSError, ValueError):
         # NUL や、元のバイトに戻せないサロゲートは引数にできない。Git の失敗と同じく扱う。
         return subprocess.CompletedProcess(command, 128, b"", b"")
 
@@ -172,12 +240,15 @@ def read_blobs(root: Path, oids: set[str]) -> dict[str, bytes]:
     """
     if not oids:
         return {}
+    executable = _resolve_git_executable(root)
+    if executable is None:
+        raise VerificationError(ERRORS["bad_git"])
     contents: dict[str, bytes] = {}
     with tempfile.TemporaryFile() as request:
         request.write("".join(f"{oid}\n" for oid in sorted(oids)).encode("ascii"))
         request.seek(0)
         with subprocess.Popen(
-            ["git", "-C", str(root), "cat-file", "--batch"],
+            [executable, "-C", str(root), "cat-file", "--batch"],
             stdin=request,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

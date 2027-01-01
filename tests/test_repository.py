@@ -703,5 +703,6 @@ def test_windows_timeout_kills_process_tree(
     assert "0.05" in result.evidence
     assert len(killed) == 1
     quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "check": False}
-    assert calls == [(["taskkill", "/F", "/T", "/PID", str(killed[0])], quiet)]
+    taskkill = criteria._resolve_taskkill_executable()
+    assert calls == [([taskkill, "/F", "/T", "/PID", str(killed[0])], quiet)]
     assert capfd.readouterr() == ("", "")

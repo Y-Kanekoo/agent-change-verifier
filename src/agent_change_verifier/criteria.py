@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .catalog import DEFAULT_LANG, ERRORS, UI, Lang, render, validate_lang
 from .models import CriterionResult, Severity, Status
@@ -117,13 +117,22 @@ def is_device_name(name: str) -> bool:
     return any(stem.upper() in DEVICE_NAMES for stem in stems)
 
 
+def _resolve_taskkill_executable() -> str:
+    """Windows の taskkill.exe の絶対パスを返す（作業ディレクトリからの偽バイナリ起動を防ぐ）。"""
+    raw_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or ""
+    root = PureWindowsPath(raw_root) if raw_root else PureWindowsPath(r"C:\Windows")
+    if not root.is_absolute():
+        root = PureWindowsPath(r"C:\Windows")
+    return str(root / "System32" / "taskkill.exe")
+
+
 def stop_tree(process: subprocess.Popen[bytes]) -> None:
     """起動したプロセスを、その子プロセスごと止める。すでに終了していれば何もしない。"""
     if sys.platform == "win32":
         try:
             # 標準出力は検査結果だけにするため、taskkill の出力は捨てる。
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                [_resolve_taskkill_executable(), "/F", "/T", "/PID", str(process.pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
