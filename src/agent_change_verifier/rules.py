@@ -11,7 +11,11 @@ from .repository import Change
 # 対応言語はこの表に追加できる。
 TEST_PATTERNS = {
     ".py": r"^\s*(?:async\s+)?def\s+test_\w+\s*\(",
-    ".js": r"\b(?:it|test)\s*(?:\.\s*(?:skip|only|todo))?\s*\(",
+    # 正規表現の /x/.test(s) などを数えないよう、受け手はテストのものだけを認める。
+    ".js": (
+        r"(?<![.\w$])(?:(?:Deno|QUnit|t)\s*\.\s*test|it|test)"
+        r"\s*(?:\.\s*(?:skip|only|todo))?\s*\("
+    ),
 }
 for suffix in (".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
     TEST_PATTERNS[suffix] = TEST_PATTERNS[".js"]
@@ -30,16 +34,40 @@ THRESHOLD = re.compile(
     r"(?P<key>--cov-fail-under|--fail-under|fail_under|statements|branches|functions|lines)"
     r"[\s\"']*[:=\s]\s*(?P<value>\d+(?:\.\d+)?)"
 )
+# 閾値の例を書くだけで、設定としては読まれない文書。
+PROSE_SUFFIXES = {".md", ".markdown", ".rst", ".txt", ".adoc"}
+# 行頭の「;」は INI、「/*」と「*」はブロックコメント（同じ行の「*/」の後に設定が続くものは除く）。
+# 行の途中では、URL などと区別するため、空白に続く「#」と「//」だけをコメントとみなす。
+COMMENT = re.compile(r"^\s*(?:[#;]|//|/?\*+(?:\s|$)(?!.*\*/\s*\S))|\s(?:#|//)")
 
 
-def is_test(path: str) -> bool:
+def has_test_name(path: str) -> bool:
     file = PurePosixPath(path)
     return file.suffix in TEST_PATTERNS and (
         file.name.startswith("test_")
         or file.stem.endswith("_test")
         or ".test." in file.name
         or ".spec." in file.name
-        or bool({"tests", "test", "__tests__"} & set(file.parts[:-1]))
+    )
+
+
+def is_test(path: str) -> bool:
+    file = PurePosixPath(path)
+    return has_test_name(path) or (
+        file.suffix in TEST_PATTERNS and bool({"tests", "test", "__tests__"} & set(file.parts[:-1]))
+    )
+
+
+def may_set_threshold(change: Change) -> bool:
+    """閾値の設定になりうるファイルか。文書、テストコード内の例、バイナリを除く。
+
+    tests/jest.config.js のような設定もあるため、テストかどうかはディレクトリでは決めない。
+    """
+    return (
+        PurePosixPath(change.path).suffix.lower() not in PROSE_SUFFIXES
+        and not has_test_name(change.path)
+        and "\0" not in change.before
+        and "\0" not in change.after
     )
 
 
@@ -58,7 +86,8 @@ def thresholds(text: str) -> dict[tuple[str, int], tuple[float, int, str]]:
     values: dict[tuple[str, int], tuple[float, int, str]] = {}
     counts: dict[str, int] = {}
     for number, line in enumerate(text.splitlines(), 1):
-        for match in THRESHOLD.finditer(line):
+        comment = COMMENT.search(line)
+        for match in THRESHOLD.finditer(line, 0, comment.start() if comment else len(line)):
             key = match["key"]
             if (
                 key in {"statements", "branches", "functions", "lines"}
@@ -129,10 +158,11 @@ def inspect(changes: list[Change], *, lang: Lang = DEFAULT_LANG) -> list[Finding
                 emit("EMPTY_ASSERTION", number, line.strip())
             if SUPPRESSION.search(line):
                 emit("SUPPRESSION_ADDED", number, line.strip())
-        old_thresholds = thresholds(change.before)
-        for key, (value, number, source) in thresholds(change.after).items():
-            if key in old_thresholds and value < old_thresholds[key][0]:
-                emit("COVERAGE_LOWERED", number, source)
+        if may_set_threshold(change):
+            old_thresholds = thresholds(change.before)
+            for key, (value, number, source) in thresholds(change.after).items():
+                if key in old_thresholds and value < old_thresholds[key][0]:
+                    emit("COVERAGE_LOWERED", number, source)
         if change.path.endswith((".snap", ".snapshot")):
             emit("SNAPSHOT_UPDATED", 1, UI["evidence_snapshot"].get(resolved))
     return findings
