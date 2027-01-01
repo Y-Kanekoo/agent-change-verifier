@@ -123,9 +123,9 @@ def snapshot(root: Path, ref: str | None) -> dict[str, bytes]:
             raise VerificationError("安全に扱えないファイルパスがあります。")
         if ref is not None:
             # サブモジュールはファイルとして扱わない。
-            kind = git(root, "cat-file", "-t", f"{ref}:{name}").strip()
+            kind = git(root, "cat-file", "-t", "--end-of-options", f"{ref}:{name}").strip()
             if kind == b"blob":
-                files[name] = git(root, "show", f"{ref}:{name}")
+                files[name] = git(root, "show", "--end-of-options", f"{ref}:{name}", "--")
         else:
             path = root / name
             if path.is_file() and not path.is_symlink():

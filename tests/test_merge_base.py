@@ -97,10 +97,21 @@ def test_option_like_values_are_not_passed_as_options(stale: Path) -> None:
     for base, head in (("--stat", "HEAD"), ("HEAD", "--stat"), ("--stat", None)):
         with pytest.raises(VerificationError):
             renames(stale, base, head)
-    # 「-」で始まる名前の参照は update-ref で実際に作れる。空の tree を指す -d を読み取る。
-    empty = run(stale, "hash-object", "-w", "-t", "tree", "/dev/null")
-    run(stale, "update-ref", "refs/tags/-d", empty)
-    assert snapshot(stale, "-d") == {}
+    # 「-」で始まる名前の参照は update-ref で実際に作れる。
+    run(stale, "update-ref", "refs/tags/-d", "main")
+    expected = snapshot(stale, "main")
+    assert set(expected) == {"LICENSE", "README.md", "tests/test_1.py", "tests/test_2.py"}
+    assert snapshot(stale, "-d") == expected
+
+
+def test_file_named_like_object_is_not_a_path(stale: Path, capsys) -> None:
+    """「SHA:パス」と同じ名前のファイルがあっても、コミットの内容を読み取る。"""
+    base, head = run(stale, "merge-base", "main", "HEAD"), run(stale, "rev-parse", "HEAD")
+    for commit_id in (base, head):
+        write(stale, f"{commit_id}:tests/test_1.py", "")
+    code, payload = check_json(capsys, *CHECK, "--merge-base")
+    assert code == 0
+    assert payload["changed_files"] == ["README.md"]
 
 
 def test_stale_base_is_reported_without_option(stale: Path, capsys) -> None:
