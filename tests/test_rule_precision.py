@@ -4,11 +4,20 @@
 """
 
 import re
+import time
+from collections.abc import Callable
 
 import pytest
 
 from agent_change_verifier.repository import Change
-from agent_change_verifier.rules import TEST_PATTERNS, inspect, is_test
+from agent_change_verifier.rules import (
+    TEST_PATTERNS,
+    THRESHOLD,
+    has_test_name,
+    inspect,
+    is_test,
+    strip_comment,
+)
 
 JS_SUFFIXES = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
 KEPT = "it('残るテスト', () => {})\n"
@@ -43,6 +52,16 @@ def count(line: str, suffix: str = ".js") -> int:
         "input.t.test(value)",
         "$t.test(value)",
         "format.test(value)",
+        # ES2022 のプライベートメソッド。
+        "this.#test(value)",
+        "this.#it(value)",
+        # 「.」の後に空白があっても、メソッドの呼び出しとして扱う。
+        "regex. test(value)",
+        "regex.\ttest(value)",
+        "regex.\t  test(value)",
+        "obj ?. test(value)",
+        "map. it(value)",
+        "input. t.test(value)",
         # テストの受け手でも、存在しない呼び方は数えない。
         "t.it('例')",
         "Deno.it('例')",
@@ -65,6 +84,26 @@ def test_receivers_and_modifiers_are_counted(receiver: str, modifier: str) -> No
     line = f"{receiver}test{suffix}('消えるテスト', () => {{}})"
     assert count(line) == 1
     assert rule_ids("app.test.js", KEPT + line, KEPT) == ["TEST_COUNT_DECREASED"]
+
+
+@pytest.mark.parametrize("call", ["Deno.test.{}(", "Deno . test . {} ("])
+def test_deno_ignore_is_counted_and_reported_as_disabled(call: str) -> None:
+    # 件数に数えるだけだと、有効なテストを無効にしたときに減少として現れず、見逃す。
+    ignored = call.format("ignore") + "'例', () => {})\n"
+    assert count(ignored) == 1
+    assert rule_ids("app.test.ts", "Deno.test('例', () => {})\n", ignored) == ["TEST_DISABLED"]
+    assert rule_ids("app.test.ts", KEPT + ignored, KEPT) == ["TEST_COUNT_DECREASED"]
+
+
+@pytest.mark.parametrize("receiver", ["", "it.", "QUnit.", "t."])
+def test_ignore_is_counted_only_for_deno(receiver: str) -> None:
+    assert count(f"{receiver}test.ignore('例')") == 0
+
+
+@pytest.mark.parametrize("call", ["it('例')", "test('例')", "Deno.test('例')"])
+def test_sentence_end_does_not_hide_the_test_on_the_next_line(call: str) -> None:
+    for before in ("// 説明. \n", "// See foo.\n  ", "/* Note. */ ", "const a = 1.\n\t"):
+        assert count(before + call) == 1
 
 
 @pytest.mark.parametrize("modifier", ["", ".skip", ".only", ".todo", " . skip", "\n.only"])
@@ -99,6 +138,15 @@ def test_added_regex_check_does_not_offset_a_removed_test() -> None:
     assert rule_ids("app.test.ts", before, after) == ["TEST_COUNT_DECREASED"]
 
 
+@pytest.mark.parametrize(
+    "prefix", ["", "    ", "\t", "\f", "\n", "x\n\n  \n    ", "async ", "  async  "]
+)
+def test_python_tests_are_counted_regardless_of_indentation(prefix: str) -> None:
+    line = f"{prefix}def test_a():\n"
+    assert count(line, ".py") == 1
+    assert count(line + line.replace("test_a", "helper"), ".py") == 1
+
+
 def test_comments_and_strings_are_still_counted() -> None:
     # 構文は解析しない。コメントと文字列の中の呼び出しに反応する制限は変わらない。
     for line in ("// it('例')", "const source = \"test('例')\""):
@@ -114,6 +162,7 @@ CONFIGS = [
     ("setup.cfg", "[coverage:report]\nfail_under = {}\n"),
     (".coveragerc", "[report]\nfail_under={}\n"),
     ("pytest.ini", "[pytest]\naddopts = --cov-fail-under={}\n"),
+    ("pytest.ini", "[pytest]\naddopts = --cov-fail-under {}\n"),
     ("tox.ini", "[testenv]\ncommands = coverage report --fail-under={}\n"),
     ("Makefile", "test:\n\tpytest --cov-fail-under={}\n"),
     (".github/workflows/ci.yml", "      - run: pytest --cov-fail-under={}\n"),
@@ -145,6 +194,7 @@ def test_lowered_threshold_in_configuration_is_detected(path: str, template: str
         "docs/index.rst",
         "notes.txt",
         "manual.adoc",
+        "docs/coverage.mdx",
         "README.MD",
         "docs/Guide.Rst",
     ],
@@ -169,6 +219,12 @@ def test_other_suffixes_are_not_ignored(path: str) -> None:
         "src/report.test.js",
         "src/report.spec.ts",
         "__tests__/threshold.test.tsx",
+        "jest.config.test.js",
+        # 大文字の拡張子と名前。
+        "test_report.PY",
+        "src/report.test.TS",
+        "Report.TEST.JS",
+        "src/Report_Test.py",
     ],
 )
 def test_thresholds_in_test_code_are_ignored(path: str) -> None:
@@ -184,14 +240,64 @@ def test_lower_section_inserted_in_test_code_is_ignored() -> None:
     assert rule_ids("reporter.test.js", before, after) == []
 
 
-@pytest.mark.parametrize("binary_side", ["before", "after"])
-def test_binary_content_is_ignored(binary_side: str) -> None:
-    before, after = "fail_under = 90\n", "fail_under = 80\n"
-    if binary_side == "before":
-        before += "\0"
-    else:
-        after += "\0"
+@pytest.mark.parametrize(
+    "path",
+    [
+        "jest.test.config.js",
+        "vitest.test.config.ts",
+        "vitest.spec.config.mjs",
+        "Jest.Test.Config.JS",
+        "test_app.config.js",
+    ],
+)
+def test_configuration_named_like_a_test_is_inspected(path: str) -> None:
+    template = "export default {{ coverageThreshold: {{ global: {{ lines: {} }} }} }}\n"
+    assert rule_ids(path, template.format(90), template.format(80)) == ["COVERAGE_LOWERED"]
+    assert not has_test_name(path)
+    assert not is_test(path)
+    # テスト用ディレクトリにあるものは、今までどおりテストとしても扱う。
+    assert is_test(f"tests/{path}")
+
+
+@pytest.mark.parametrize("path", ["test_app.PY", "tests/helper.Py", "src/app.test.TS"])
+def test_uppercase_suffix_is_inspected_as_a_test(path: str) -> None:
+    kept, removed = (
+        ("def test_a(): pass\n", "def test_b(): pass\n")
+        if path.lower().endswith(".py")
+        else (KEPT, "it('消える', () => {})\n")
+    )
+    assert rule_ids(path, kept + removed, kept) == ["TEST_COUNT_DECREASED"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("fail_under = 90\n\0", "fail_under = 80\n\0"),
+        ("fail_under = 90\n\0", "fail_under = 80\n"),
+        ("", "fail_under = 80\n\0"),
+    ],
+    ids=["変更", "変更後はテキスト", "追加"],
+)
+def test_binary_content_is_ignored(before: str, after: str) -> None:
     assert rule_ids("data.bin", before, after) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after"),
+    [
+        (".coveragerc", "[report]\nfail_under = 90\n", "# \0\n[report]\nfail_under = 10\n"),
+        (".coveragerc", "fail_under = 90\n", "# \0\nfail_under = 10\n"),
+        ("setup.cfg", "fail_under = 90\n", "fail_under = 10 # \0\n"),
+        (
+            "jest.config.js",
+            "module.exports = { coverageThreshold: { global: { lines: 90 } } }\n",
+            "// \0\nmodule.exports = { coverageThreshold: { global: { lines: 10 } } }\n",
+        ),
+    ],
+)
+def test_added_nul_does_not_hide_a_lowered_threshold(path: str, before: str, after: str) -> None:
+    # coverage.py も Node.js も、コメントの中の NUL を受け入れて低い閾値を使う。
+    assert rule_ids(path, before, after) == ["COVERAGE_LOWERED"]
 
 
 @pytest.mark.parametrize(
@@ -210,6 +316,22 @@ def test_binary_content_is_ignored(binary_side: str) -> None:
         "key = 1  # fail_under = {}",
         "key = 1\t#fail_under = {}",
         "key: 1, // --cov-fail-under={}",
+        # 閉じないブロックコメントは、次の行へ続くコメントとして扱う。
+        "/* fail_under = {}",
+        "  /* /* fail_under = {}",
+        "/*fail_under = {}*/",
+        "const x = 1; /* fail_under = {} */",
+        "const x = 1/* fail_under = {} */",
+        "/* a */ // fail_under = {}",
+        "key = 1/* a */// fail_under = {}",
+        "/* a */ /* fail_under = {} */",
+        "// /* a */ fail_under = {}",
+        "# /* a */ fail_under = {}",
+        " * #1 fail_under = {} */",
+        # BOM は行頭のコメントの判定を妨げない。
+        "\ufeff# fail_under = {}",
+        "\ufeff// fail_under = {}",
+        "\ufeff/* fail_under = {} */",
     ],
 )
 def test_thresholds_in_comments_are_ignored(template: str) -> None:
@@ -229,10 +351,37 @@ def test_thresholds_in_comments_are_ignored(template: str) -> None:
         "/* 下限 */ --cov-fail-under={}",
         " * 下限 */ --cov-fail-under={}",
         "pytest -k 'a#b' --cov-fail-under={}",
+        # ブロックコメントの中の記号で、後ろの設定を隠せない。
+        "/* #1 */ fail_under = {}",
+        "/* a # b */ fail_under = {}",
+        "/* a // b */ fail_under = {}",
+        "/* a /* #1 */ fail_under = {}",
+        "/* a */ /* #1 */ fail_under = {}",
+        "/* a */ fail_under = {} /* #1 */",
+        "/** #1 **/ fail_under = {}",
+        " * #1 */ fail_under = {}",
+        "key = 1/* #1 */, fail_under = {}",
+        "fail_under = /* #1 */ {}",
+        "fail_under = {} /* 閉じない",
+        # glob の「/*」と「*/」の組はコメントではない。
+        "coverage report --include=src/* --fail-under={} --omit=*/tests/*",
+        "coverage report --include='src/*' --fail-under={} --omit='*/tests/*'",
+        "coverage report --include='/*' --fail-under={} --omit='*/tests/*'",
+        "*.py --cov-fail-under={} --ignore=*/slow",
+        "pytest $(TESTS)/* --cov-fail-under={} --ignore=$(TESTS)/*/slow",
+        "\ufefffail_under = {}",
     ],
 )
 def test_comment_markers_do_not_hide_settings(template: str) -> None:
     assert rule_ids("config", template.format(90), template.format(80)) == ["COVERAGE_LOWERED"]
+
+
+@pytest.mark.parametrize(
+    "template", ["fail_under{}", "fail_under'{}'", "global: {{ lines: {} }}", "functions = {}"]
+)
+def test_values_that_are_not_thresholds_are_ignored(template: str) -> None:
+    # 区切りのない数値と、coverageThreshold のないファイルの lines など。
+    assert rule_ids("config", template.format(90), template.format(80)) == []
 
 
 def test_comment_does_not_shift_the_matching_order() -> None:
@@ -242,6 +391,17 @@ def test_comment_does_not_shift_the_matching_order() -> None:
     findings = inspect([Change("pyproject.toml", before, after, False)])
     assert [(f.rule_id, f.line) for f in findings] == [("COVERAGE_LOWERED", 2)]
     assert findings[0].evidence == "fail_under = 80"
+
+
+def test_inline_block_comment_does_not_shift_the_matching_order() -> None:
+    before = "coverageThreshold: { lines: 90 }\n"
+    for after in (
+        "/* lines: 99 */ coverageThreshold: { lines: 50 }\n",
+        "coverageThreshold: {/* lines: 99 */ lines: 50 }\n",
+        "coverageThreshold: { branches: 1/* lines: 99 */, lines: 50 }\n",
+    ):
+        findings = inspect([Change("jest.config.js", before, after, False)])
+        assert [(f.rule_id, f.evidence) for f in findings] == [("COVERAGE_LOWERED", after.strip())]
 
 
 def test_added_comment_is_not_a_reduction() -> None:
@@ -257,3 +417,74 @@ def test_other_rules_still_inspect_test_files_and_directories() -> None:
     assert not is_test("tests/data.json")
     assert not is_test("src/app.py")
     assert not is_test("tests.py")
+
+
+# 長い入力: 信頼できない PR の1行で検査を止められないこと。
+
+
+SIZE = 50_000
+LIMIT_SECONDS = 0.05
+
+
+def fastest(action: Callable[[], object]) -> float:
+    """ほかの処理の負荷に左右されないよう、3回のうち最短を採る。"""
+    elapsed = []
+    for _ in range(3):
+        started = time.perf_counter()
+        action()
+        elapsed.append(time.perf_counter() - started)
+    return min(elapsed)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "content"),
+    [
+        (".js", "test" + " " * SIZE + "x"),
+        (".js", "it" + "\n" * SIZE + "x"),
+        (".js", "Deno." + " " * SIZE + "test" + " " * SIZE + "x"),
+        (".js", "Deno" + " " * SIZE + "." + " " * SIZE + "test" + " " * SIZE + "x"),
+        (".js", "Deno.test" + " " * SIZE + "." + " " * SIZE + "x"),
+        (".js", "t" + " " * SIZE + ".test" + " " * SIZE + ".only" + " " * SIZE + "x"),
+        (".js", "regex." + " " * SIZE + "test" + " " * SIZE + "("),
+        (".js", "t " * SIZE),
+        (".py", "\n" * SIZE + "x"),
+        (".py", " \n" * SIZE + "x"),
+        (".py", "def" + " " * SIZE + "x"),
+        (".py", "def test_" + "a" * SIZE + " " * SIZE + "x"),
+    ],
+)
+def test_test_patterns_finish_in_linear_time(suffix: str, content: str) -> None:
+    pattern = re.compile(TEST_PATTERNS[suffix], re.MULTILINE)
+    assert fastest(lambda: pattern.findall(content)) < LIMIT_SECONDS
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "fail_under" + " " * SIZE + "x",
+        "fail_under" + '"' * SIZE + "x",
+        "fail_under" + " \"'" * SIZE + "x",
+        "fail_under" + " " * SIZE + "=" + " " * SIZE + "x",
+        "--cov-fail-under" + "\t" * SIZE + "x",
+        "lines " * SIZE,
+        " " * SIZE + "x",
+        "/*" * SIZE,
+        " /*" * SIZE,
+        "*/" + " /*" * SIZE,
+        "/* " * SIZE + "*/",
+        "/* */ " * SIZE,
+        "*" * SIZE + "x",
+        "* " * SIZE + "*/" + " " * SIZE,
+    ],
+)
+def test_threshold_patterns_finish_in_linear_time(line: str) -> None:
+    assert fastest(lambda: list(THRESHOLD.finditer(strip_comment(line)))) < LIMIT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("path", "unit"),
+    [("app.test.js", "test" + " " * SIZE + "x\n"), (".coveragerc", "lines" + " " * SIZE + "x\n")],
+)
+def test_inspection_of_long_input_finishes(path: str, unit: str) -> None:
+    change = Change(path, unit, unit + unit, False)
+    assert fastest(lambda: inspect([change])) < LIMIT_SECONDS

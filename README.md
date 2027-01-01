@@ -58,14 +58,14 @@ JSON には `passed`、`fail_on`、`comparison`、`changed_files`、`renamed_fil
 | --- | --- | --- |
 | `TEST_FILE_DELETED` | error | テストファイルの削除 |
 | `TEST_COUNT_DECREASED` | error | Python の `def test_` / `async def test_`、JS/TS の `it()` / `test()`（`Deno.test()`、`QUnit.test()`、`t.test()` を含む）の数の減少 |
-| `TEST_DISABLED` | error | `pytest.mark.skip/skipif/xfail`、`pytest.skip/xfail()`、JS/TS の `it/test/describe.skip/only/todo`、`xit/xtest/xdescribe` の追加 |
+| `TEST_DISABLED` | error | `pytest.mark.skip/skipif/xfail`、`pytest.skip/xfail()`、JS/TS の `it/test/describe.skip/only/todo`、`xit/xtest/xdescribe`、`Deno.test.ignore` の追加 |
 | `ASSERTION_DECREASED` | error | テストファイル単位のアサーション数の減少 |
 | `EMPTY_ASSERTION` | error | `assert True`、`assert 1`、`expect(true)` の追加 |
 | `COVERAGE_LOWERED` | error | `--cov-fail-under`、`--fail-under`、`fail_under`、`coverageThreshold` 内の数値閾値の引き下げ。文書、テストコード、コメントの中は対象外 |
 | `SUPPRESSION_ADDED` | warning | `# noqa`、`# type: ignore`、`eslint-disable`、`@ts-ignore`、`@ts-expect-error` の追加 |
 | `SNAPSHOT_UPDATED` | warning | `.snap` / `.snapshot` の変更・追加・削除。期待値更新の妥当性を人間が確認 |
 
-Python は `.py`、JS/TS は `.js/.jsx/.ts/.tsx/.mjs/.cjs` に対応します。`test_` で始まる名前、`_test` で終わる stem、`.test.` / `.spec.` を含む名前、`tests/` / `test/` / `__tests__/` 内のファイルをテストとして扱います。言語別のケース検出式は `rules.py` の `TEST_PATTERNS` に集約しています。
+Python は `.py`、JS/TS は `.js/.jsx/.ts/.tsx/.mjs/.cjs` に対応します。`test_` で始まる名前、`_test` で終わる stem、`.test.` / `.spec.` を含む名前、`tests/` / `test/` / `__tests__/` 内のファイルをテストとして扱います。ファイル名と拡張子の大文字と小文字は区別しません。`jest.test.config.js` のように `.config` で終わる stem は、名前ではテストとみなしません。言語別のケース検出式は `rules.py` の `TEST_PATTERNS` に集約しています。
 
 行番号は原則として変更後、削除・件数減少は変更前です。件数減少は最初の該当行を根拠として表示します。
 
@@ -261,8 +261,8 @@ uv sync
 - ヒューリスティックなので誤検知・見逃しがあります。コメント・文字列中のパターンにも反応し、エイリアス、動的生成、複数行表現、パラメーター化による実行件数は完全には追跡しません。
 - テストの移動・改名は Git の rename 検出（`git diff -M`、既定の類似度 50%）で追跡し、移動前の内容と比べて検査します。出力の `renamed_files`（テキストでは「移動:」）に対応を示します。テストとして検出されないパスへの移動は削除として扱います。類似度が 50% 未満の書き換え（別のテストフレームワークへの移行など）は削除と追加として扱うため、削除の検出結果は人間が確認してください。作業ツリーとの比較では、未追跡ファイルを含めるために `.git` 内の一時インデックスへ登録し、その結果を比べます（本来のインデックスと作業ツリーは変更しません）。差分の検査には、改行や `filter` を変換した後の内容を使います。
 - アサーションはファイル単位の字句的な件数です。意味の弱い期待値への変更や、同数の別テストへの置換までは保証しません。
-- JS/TS の `/x/.test(s)` のような呼び出しは、テストの件数に数えません。受け手を付けた形で数えるのは `Deno.test(`、`QUnit.test(`、`t.test(` だけです。変数名が `t` の正規表現は誤って数え、`check.it(` などほかの受け手のテストと `it.each` は数えません。
-- 閾値は、文書（`.md`、`.markdown`、`.rst`、`.txt`、`.adoc`）、名前で決まるテストファイル（`test_*.py`、`*_test.py`、`*.test.*`、`*.spec.*`）、NUL を含むファイルでは調べません。`tests/jest.config.js` のように、テスト用ディレクトリにある設定は調べます。コメントは行単位で判定するため、値の中に空白に続く `#` や `//` があると、その後ろを見逃します。
+- JS/TS の `/x/.test(s)` のような呼び出しは、テストの件数に数えません。受け手を付けた形で数えるのは `Deno.test(`、`QUnit.test(`、`t.test(` だけです。変数名が `t` の正規表現と、`regex.` の直後で改行した `test(s)` は誤って数え、`check.it(` などほかの受け手のテストと `it.each` は数えません。
+- 閾値は、文書（`.md`、`.mdx`、`.markdown`、`.rst`、`.txt`、`.adoc`）、名前で決まるテストファイル（`test_*.py`、`*_test.py`、`*.test.*`、`*.spec.*`。大文字と小文字は区別しません）、変更前に NUL を含むファイルでは調べません。`tests/jest.config.js` のようにテスト用ディレクトリにある設定と、`jest.test.config.js` のように `.config` で終わる名前の設定は調べます。コメントは行単位で判定するため、値の中に空白に続く `#` や `//` があると、その後ろを見逃します。複数行のブロックコメントは、行頭に `*` がない途中の行をコメントとみなしません。
 - 閾値の対応付けはキーと出現順です。設定の移動・複雑な式や閾値設定そのものの削除は検出できない場合があります。
 - スナップショット更新は内容の正しさを検証せず、該当拡張子の差分を一律警告します。
 - 作業ツリーの無視ファイルは対象外です。シンボリックリンクとサブモジュールは、作業ツリーとの比較でも、2つの参照の比較でも対象外です（`command` 用の一時コピーにも含めません）。テストファイルをリンクに置き換えた場合は、削除として検出します。

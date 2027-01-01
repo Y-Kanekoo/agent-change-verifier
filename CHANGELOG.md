@@ -2,8 +2,11 @@
 
 ## 未リリース
 
-- **判定が変わる点**: JS/TS のテストの件数で、`/x/.test(s)` や `shell.test()` のような、テストではない `.test()` を数えないようにした。受け手を付けた形は `Deno.test(`、`QUnit.test(`、`t.test(` だけを数える。ほかの受け手（`check.it(` など）は数えない。
-- **判定が変わる点**: `COVERAGE_LOWERED` で、文書（`.md`、`.markdown`、`.rst`、`.txt`、`.adoc`）、名前で決まるテストファイル（`test_*.py`、`*.test.ts` など）、NUL を含むファイル、コメントの中の数値を調べないようにした。設定の例やテスト用の値の書き換えを、閾値の引き下げと報告しない。
+- **判定が変わる点**: JS/TS のテストの件数で、`/x/.test(s)` や `shell.test()` のような、テストではない `.test()` を数えないようにした。`this.#test()` と、`regex. test(s)` のように `.` の後に空白がある形も数えない。受け手を付けた形は `Deno.test(`、`QUnit.test(`、`t.test(` だけを数える。ほかの受け手（`check.it(` など）は数えない。
+- **判定が変わる点**: `COVERAGE_LOWERED` で、文書（`.md`、`.mdx`、`.markdown`、`.rst`、`.txt`、`.adoc`）、名前で決まるテストファイル（`test_*.py`、`*.test.ts` など）、変更前に NUL を含むファイル、コメント（同じ行で閉じる `/* */` を含む）の中の数値を調べないようにした。設定の例やテスト用の値の書き換えを、閾値の引き下げと報告しない。
+- **判定が変わる点**: `Deno.test.ignore(` をテストの件数に数え、追加を `TEST_DISABLED` として報告するようにした。
+- **判定が変わる点**: テストファイルの判定で、拡張子とファイル名の大文字と小文字を区別しないようにした（`test_app.PY`、`app.TEST.js`）。`jest.test.config.js` のように `.config` で終わる名前は、テスト用ディレクトリの外ではテストとして扱わない。
+- 長い空白や改行を含む行で、検査時間が長さの2乗で増える問題を修正。5万文字の1行で数秒から十数秒かかっていた。
 - 固定した PR の一覧で検出と所要時間を計測する `scripts/measure_precision.py` を追加。
 - `--lang en|ja`（CLI の既定は `ja`）、`acv --version`、`python -m agent_change_verifier` を追加。全ルール・全受け入れ条件・全エラー・ヘルプを日英両対応にした（`inspect`・`evaluate`・`to_sarif`・`VerificationError.localized` で未対応言語を `ValueError` で拒否）。
 - SARIF 2.1.0 出力（`--format sarif` および1回実行でログと SARIF を同時に出す `--sarif-file`）を追加。OASIS SARIF 2.1.0 公式スキーマ（errata01）で検証し、`originalUriBaseIds["%SRCROOT%"]`、変更前ルールの行マッピング、条件ファイルの `id` 行検出とリポジトリ外条件の振り分け、`--sarif-file` の事前検査（非通常ファイル・書き込み不可の親ディレクトリをコマンド実行前に拒否）に対応。
