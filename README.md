@@ -31,11 +31,17 @@ acv check --base origin/main --head HEAD --merge-base
 # 受け入れ条件も確認。command 条件の実行には明示的な許可が必要
 acv check --base origin/main --criteria examples/criteria.toml --run-commands
 
-# 警告も不合格にする / 機械向け出力
+# 警告も不合格にする / 機械向け出力 / 英語出力 / SARIF 2.1.0
 acv check --base origin/main --fail-on warning --format json
+acv check --base origin/main --lang en --format sarif
+acv check --base origin/main --lang en --sarif-file results.sarif
+acv --version
 ```
 
 - `--head` の省略が「作業ツリー」です。文字列の `作業ツリー` を引数には渡しません。
+- `--lang en|ja` でメッセージの表示言語を切り替えられます（CLI の既定は `ja`、`check` の前後どちらにも指定可能）。`python -m agent_change_verifier` でも同じ CLI を実行できます。
+- `--format sarif` は SARIF 2.1.0 を標準出力へ ASCII で出力します。`--sarif-file PATH` を指定すると、選んだ形式（`text` / `json`）を標準出力へ出しつつ、1回の実行で SARIF 2.1.0 ファイルを原子的に書き出します。親ディレクトリは自動作成せず、存在しない親・ディレクトリ・空文字列はコマンド実行前に終了コード 2 で拒否します。
+- `GITHUB_ACTIONS=true` のときは、ログのコマンドとして解釈されうる `##[` と行頭の `::` を自動で無害化します（JSON / 標準出力の SARIF では `##[` を `#\u0023[` にエスケープし、読み込んだ値は変えません）。UTF-8 以外の標準出力（`cp1252`・`cp932`・`ascii` 等）では JSON を ASCII で出力し、テキストの表現不能文字は `\xNN` / `\uNNNN` へ置き換えて異常終了を防ぎます。
 - 既定では base と head の内容を直接比較します。分岐後に base へ入ったテストなどは、head で削除されたように見えます。base に head へ取り込まれていないコミットがあると、テキスト形式では標準エラーに案内を1行出します（判定と終了コードは変わりません）。
 - `--merge-base` を付けると、base と head（省略時は `HEAD`）の共通の祖先を比較元にします。共通の祖先がない場合、複数ある場合、履歴が浅くて見つからないか確定できない場合は終了コード 2 です。直接比較へは切り替えません。GitHub Actions の `actions/checkout` では `fetch-depth: 0` を指定してください。
 - 終了コード: `0`＝指定閾値の問題なし、`1`＝検出・条件不合格、`2`＝入力・Git・ファイル操作エラー。
@@ -173,6 +179,71 @@ acv check --base origin/main --criteria examples/criteria.toml --run-commands --
 ```
 
 エージェントが criteria 自体を弱めていないことも確認してください。外部の信頼できる criteria を `--criteria` に指定する運用も可能です。
+
+## GitHub Actions での利用（複合 Action）
+
+リポジトリ直下の `action.yml` を複合 Action として利用できます。既定で `merge-base: "true"`、`lang: "en"` が有効で、1回の実行でログ出力と SARIF 2.1.0 ファイル出力を同時に行います。
+
+```yaml
+name: agent-change-verifier
+on:
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: acv
+        uses: Y-Kanekoo/agent-change-verifier@<commit-sha>
+      - if: ${{ !cancelled() && steps.acv.outputs.sarif-path != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: ${{ steps.acv.outputs.sarif-path }}
+          category: agent-change-verifier
+```
+
+- `actions/checkout` には `fetch-depth: 0` を必ず指定してください。fork からの PR は `security-events: write` 権限を持たないため、合否の判定は実行しつつ SARIF のアップロードだけを条件で除外します。
+- 主な入力: `base`、`head`、`merge-base`（既定 `true`）、`criteria`、`run-commands`（既定 `false`）、`fail-on`（既定 `error`）、`fail-on-findings`（既定 `true`）、`format`（`text` または `json`、既定 `text`）、`lang`（`en` または `ja`、既定 `en`）、`sarif-file`。出力: `exit-code`、`sarif-path`。
+- PR は workflow やリポジトリ内の条件ファイル自体も変更できるため、必須チェック（Branch Protection / Rulesets）と `CODEOWNERS` を併用してください。
+- `run-commands: "true"` は `push`、`pull_request`、`merge_group`、`schedule`、`workflow_dispatch` でのみ許可されます（`pull_request_target`、`workflow_run`、`issue_comment` 等では終了コード 2）。
+- fork からの PR で `run-commands: "true"` を使うには、base ブランチから取り出したワークスペース外の条件ファイルが必要です（ただし実行されるコードは PR のものなので、self-hosted runner では使わないでください）:
+
+```yaml
+- env:
+    BASE_REF: ${{ github.event.pull_request.base.ref }}
+  run: git show "origin/$BASE_REF:criteria.toml" > "$RUNNER_TEMP/criteria.toml"
+- uses: Y-Kanekoo/agent-change-verifier@<commit-sha>
+  with:
+    criteria: ${{ runner.temp }}/criteria.toml
+    run-commands: "true"
+```
+
+- **SARIF と Code Scanning の制限**:
+  - GitHub は[指摘の全行が PR の差分にある場合だけ](https://docs.github.com/en/code-security/concepts/code-scanning/code-scanning-alerts) PR 上に表示します。削除されたテストは Code Scanning だけでは PR に表示されない可能性が高いため、合否の判定は Action の終了コードで行い、SARIF は補助として使ってください。
+  - GitHub は通知（`toolExecutionNotifications`）からアラートを作りません。リポジトリ外の条件ファイルを使い、`command` や `diff_touches` が不合格になった場合、Code Scanning の表示は 0 件になりえます。`fail-on-findings: false` にして Code Scanning だけで合否を決めないでください。
+- Action を使わずに `acv check` を直接実行する場合も、`GITHUB_ACTIONS=true` の環境ではログのコマンドを自動で無害化します。
+
+### 姉妹ツール（`agents-md-lint`）の Action との違い
+
+| 項目 | `agent-change-verifier` の Action | 理由 |
+| --- | --- | --- |
+| 実行回数 | 1回だけ実行し、ログと SARIF を同時に出力 | 2回実行すると `run-commands: true` で利用者のコマンドも2回実行されるため |
+| SARIF の書き込み | CLI が一時ファイル作成と `os.replace` で置換 | 途中ファイルを残さず、権限補正や OS 差を減らすため |
+| Python の起動 | `PYTHONPATH` ではなく `python -I -X utf8 -c` | `run-commands` で動く子プロセスへ `PYTHONPATH` を引き継がないため |
+| ログの保護 | CSPRNG の `::stop-commands::` と `trap` で囲む | PR 由来の根拠に含まれる `##[` / `::` をログコマンドとして解釈させないため |
+| `base` の解決 | `merge-base: true` 時は `origin/<base>` を優先 | `base.sha` が PR の取り込んだ main より古いときの誤検出を防ぐため |
+| 失敗制御の入力名 | `fail-on-findings` | `fail-on: warning` では警告でも不合格になるため |
+| `format` の選択肢 | `text` と `json` のみ（`sarif` なし） | SARIF は常にファイルへ出力し、ログには読める形式だけを出すため |
+| `sarif-file` の親ディレクトリ | 自動作成しない（存在しなければ終了コード 2） | 入力の誤りで意図しない場所にディレクトリを作らないため |
 
 ## 開発・品質チェック
 
