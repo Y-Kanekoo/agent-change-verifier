@@ -12,19 +12,46 @@ class VerificationError(Exception):
     """入力やリポジトリの検証に失敗した。"""
 
 
-def git(root: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
-    result = subprocess.run(
+BAD_GIT = "Git コマンドに失敗しました。参照とリポジトリを確認してください。"
+SHALLOW_HINT = "浅いクローンです。fetch-depth: 0 で履歴を取得してください。"
+
+
+def run_git(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """Git を実行し、失敗しても例外にせず結果を返す。"""
+    return subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, check=False, env=env
     )
+
+
+def git(root: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+    result = run_git(root, *args, env=env)
     if result.returncode:
-        raise VerificationError("Git コマンドに失敗しました。参照とリポジトリを確認してください。")
+        raise VerificationError(BAD_GIT)
     return result.stdout
 
 
-def resolve(root: Path, ref: str) -> str:
-    return (
-        git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+def is_shallow(root: Path) -> bool:
+    """履歴が浅いか。判定できない場合は False とし、元の失敗を隠さない。"""
+    result = run_git(root, "rev-parse", "--is-shallow-repository")
+    return result.returncode == 0 and result.stdout.strip() == b"true"
+
+
+def printable(ref: str) -> str:
+    """制御文字と UTF-8 にできない文字をエスケープし、エラーの出力自体が失敗しないようにする。"""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in ref
     )
+
+
+def resolve(root: Path, ref: str) -> str:
+    result = run_git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    if result.returncode:
+        hint = SHALLOW_HINT if is_shallow(root) else ""
+        raise VerificationError(f"参照 {printable(ref)} を解決できません。{hint}")
+    return result.stdout.decode().strip()
 
 
 def safe_path(name: str) -> bool:
@@ -34,7 +61,7 @@ def safe_path(name: str) -> bool:
 
 def snapshot(root: Path, ref: str | None) -> dict[str, bytes]:
     if ref is not None:
-        names = git(root, "ls-tree", "-rz", "--name-only", ref).split(b"\0")
+        names = git(root, "ls-tree", "-rz", "--name-only", "--end-of-options", ref).split(b"\0")
     else:
         names = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(
             b"\0"
@@ -81,7 +108,7 @@ def parse_renames(output: bytes) -> dict[str, str]:
 def renames(root: Path, base: str, head: str | None) -> dict[str, str]:
     """Git の rename 検出（既定の類似度 50%）で、移動・改名されたファイルを返す。"""
     if head is not None:
-        return parse_renames(git(root, *RENAME_DIFF, base, head))
+        return parse_renames(git(root, *RENAME_DIFF, "--end-of-options", base, head, "--"))
     # 作業ツリーは未追跡ファイルも比較対象なので、一時インデックスへ登録して比較する。
     # 本来のインデックスと作業ツリーは変更しない。
     git_dir = Path(git(root, "rev-parse", "--absolute-git-dir").decode().strip())
@@ -98,7 +125,9 @@ def renames(root: Path, base: str, head: str | None) -> dict[str, str]:
             temporary.unlink()
         env = {**os.environ, "GIT_INDEX_FILE": str(temporary)}
         git(root, "add", "-A", "--", ".", env=env)
-        return parse_renames(git(root, *RENAME_DIFF, "--cached", base, env=env))
+        return parse_renames(
+            git(root, *RENAME_DIFF, "--cached", "--end-of-options", base, "--", env=env)
+        )
     finally:
         temporary.unlink(missing_ok=True)
 
