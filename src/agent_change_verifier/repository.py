@@ -14,6 +14,11 @@ class VerificationError(Exception):
 
 BAD_GIT = "Git コマンドに失敗しました。参照とリポジトリを確認してください。"
 SHALLOW_HINT = "浅いクローンです。fetch-depth: 0 で履歴を取得してください。"
+NO_BASE = "比較元と比較先に共通の祖先がありません。"
+NO_BASE_SHALLOW = f"共通の祖先が見つかりません。{SHALLOW_HINT}"
+MANY_BASES = (
+    "共通の祖先が複数あります。最新の base を取り込むか、--base に SHA を指定してください。"
+)
 
 
 def run_git(
@@ -52,6 +57,26 @@ def resolve(root: Path, ref: str) -> str:
         hint = SHALLOW_HINT if is_shallow(root) else ""
         raise VerificationError(f"参照 {printable(ref)} を解決できません。{hint}")
     return result.stdout.decode().strip()
+
+
+def merge_base(root: Path, base: str, head: str) -> str:
+    """base と head の共通の祖先。1つに決まらない場合はエラーにする。"""
+    result = run_git(root, "merge-base", "--all", "--end-of-options", base, head)
+    if result.returncode not in (0, 1):
+        raise VerificationError(BAD_GIT)
+    found = result.stdout.decode().split()
+    if not found:
+        raise VerificationError(NO_BASE_SHALLOW if is_shallow(root) else NO_BASE)
+    if len(found) > 1:
+        # 1つを選ぶと、選び方によってテストの削除を見逃しうる。
+        raise VerificationError(MANY_BASES)
+    return found[0]
+
+
+def has_diverged(root: Path, base: str, head: str) -> bool:
+    """base が head の祖先でないと確定した場合だけ True。HEAD がない場合などは False。"""
+    result = run_git(root, "merge-base", "--is-ancestor", "--end-of-options", base, head)
+    return result.returncode == 1
 
 
 def safe_path(name: str) -> bool:
@@ -148,16 +173,27 @@ class Comparison:
     root: Path
     files: dict[str, bytes]
     changes: list[Change]
+    # 実際に比較したコミットの SHA。head が None の場合は作業ツリー。
+    base: str = ""
+    head: str | None = None
+    merge_base: bool = False
+    # 直接比較で、head に取り込まれていないコミットが base にある。
+    base_diverged: bool = False
 
     @property
     def renames(self) -> list[tuple[str, str]]:
         return [(c.renamed_from, c.path) for c in self.changes if c.renamed_from is not None]
 
 
-def compare(cwd: Path, base: str, head: str | None) -> Comparison:
+def compare(cwd: Path, base: str, head: str | None, *, use_merge_base: bool = False) -> Comparison:
     root = Path(git(cwd, "rev-parse", "--show-toplevel").decode().strip())
     base_commit = resolve(root, base)
     head_commit = resolve(root, head) if head is not None else None
+    base_diverged = False
+    if use_merge_base:
+        base_commit = merge_base(root, base_commit, head_commit or resolve(root, "HEAD"))
+    else:
+        base_diverged = has_diverged(root, base_commit, head_commit or "HEAD")
     before = snapshot(root, base_commit)
     after = snapshot(root, head_commit)
     moved = {
@@ -189,4 +225,12 @@ def compare(cwd: Path, base: str, head: str | None) -> Comparison:
                     renamed_to=moved.get(name),
                 )
             )
-    return Comparison(root, after, changes)
+    return Comparison(
+        root,
+        after,
+        changes,
+        base=base_commit,
+        head=head_commit,
+        merge_base=use_merge_base,
+        base_diverged=base_diverged,
+    )

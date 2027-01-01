@@ -13,8 +13,15 @@ from conftest import commit, write
 
 from agent_change_verifier.cli import main
 from agent_change_verifier.repository import (
+    BAD_GIT,
+    MANY_BASES,
+    NO_BASE,
+    Comparison,
     VerificationError,
+    compare,
+    has_diverged,
     is_shallow,
+    merge_base,
     renames,
     resolve,
     snapshot,
@@ -93,3 +100,190 @@ def test_option_like_values_are_not_passed_as_options(stale: Path) -> None:
     empty = run(stale, "hash-object", "-w", "-t", "tree", "/dev/null")
     run(stale, "update-ref", "refs/tags/-d", empty)
     assert snapshot(stale, "-d") == {}
+
+
+def test_stale_base_is_reported_without_option(stale: Path, capsys) -> None:
+    """既定の直接比較の動作を固定する。"""
+    code, payload = check_json(capsys, *CHECK)
+    assert code == 1
+    assert {f["file"] for f in payload["findings"]} == {"tests/test_2.py"}
+
+
+def test_stale_base_passes_with_merge_base(stale: Path, capsys) -> None:
+    code, payload = check_json(capsys, *CHECK, "--merge-base")
+    assert code == 0
+    assert payload["changed_files"] == ["README.md"]
+    assert payload["comparison"] == {
+        "base": run(stale, "merge-base", "main", "HEAD"),
+        "head": run(stale, "rev-parse", "HEAD"),
+        "merge_base": True,
+        "base_diverged": False,
+    }
+
+
+def test_criteria_ignore_base_only_changes(stale: Path, tmp_path: Path, capsys) -> None:
+    path = tmp_path / "criteria.toml"
+    path.write_text(
+        '[[criteria]]\nid = "license"\ndescription = "ライセンスを維持"\n'
+        'kind = "diff_not_touches"\npattern = "LICENSE"\n',
+        encoding="utf-8",
+    )
+    args = [*CHECK, "--criteria", str(path)]
+    assert check_json(capsys, *args)[1]["criteria"][0]["status"] == "failed"
+    code, payload = check_json(capsys, *args, "--merge-base")
+    assert code == 0
+    assert payload["criteria"][0]["status"] == "passed"
+
+
+def test_deletion_in_branch_is_still_reported(stale: Path, capsys) -> None:
+    (stale / "tests/test_1.py").unlink()
+    commit(stale)
+    code, payload = check_json(capsys, *CHECK, "--merge-base")
+    assert code == 1
+    assert {f["file"] for f in payload["findings"]} == {"tests/test_1.py"}
+
+
+def test_ours_merge_dropping_tests_is_reported(stale: Path, capsys) -> None:
+    """main を取り込んだことにして、main のテストを捨てても見逃さない。"""
+    run(stale, "merge", "-q", "-s", "ours", "-m", "取り込み", "main")
+    code, payload = check_json(capsys, *CHECK, "--merge-base")
+    assert code == 1
+    assert {f["file"] for f in payload["findings"]} == {"tests/test_2.py"}
+
+
+def test_worktree_with_merge_base(stale: Path, capsys) -> None:
+    args = ["check", "--base", "main", "--merge-base"]
+    code, payload = check_json(capsys, *args)
+    assert code == 0
+    assert payload["changed_files"] == ["README.md"]
+    assert payload["comparison"]["base"] == run(stale, "merge-base", "main", "HEAD")
+    assert payload["comparison"]["head"] is None
+    (stale / "tests/test_1.py").unlink()
+    code, payload = check_json(capsys, *args)
+    assert code == 1
+    assert {f["file"] for f in payload["findings"]} == {"tests/test_1.py"}
+
+
+def test_detached_head_in_linked_worktree(
+    stale: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    linked = tmp_path / "linked"
+    run(stale, "worktree", "add", "-q", "--detach", str(linked), "topic")
+    monkeypatch.chdir(linked)
+    for args in (CHECK, ["check", "--base", "main"]):
+        code, payload = check_json(capsys, *args, "--merge-base")
+        assert code == 0
+        assert payload["changed_files"] == ["README.md"]
+
+
+def test_unrelated_histories_are_an_error(stale: Path, capsys) -> None:
+    run(stale, "switch", "-q", "--orphan", "alone")
+    write(stale, "app.py", "x = 1\n")
+    commit(stale)
+    with pytest.raises(VerificationError) as error:
+        compare(stale, "main", "HEAD", use_merge_base=True)
+    assert error.value.args[0] == NO_BASE
+    assert main([*CHECK, "--merge-base"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+    code, payload = check_json(capsys, *CHECK, "--merge-base")
+    assert code == 2
+    assert payload["passed"] is False
+    assert payload["error"]
+
+
+def test_shallow_clone_explains_fetch_depth(
+    stale: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    clone = tmp_path / "clone"
+    run(tmp_path, "clone", "-q", "--depth=1", "--no-single-branch", stale.as_uri(), str(clone))
+    monkeypatch.chdir(clone)
+    # 共通の祖先が見つからない場合と、履歴にない SHA を指定した場合。
+    for base in ("origin/main", run(stale, "merge-base", "main", "topic")):
+        code, payload = check_json(capsys, "check", "--base", base, "--merge-base")
+        assert code == 2
+        assert FETCH_DEPTH in payload["error"]
+
+
+def test_multiple_merge_bases_are_an_error(stale: Path) -> None:
+    topic, latest = run(stale, "rev-parse", "topic"), run(stale, "rev-parse", "main")
+    run(stale, "merge", "-q", "-m", "main を取り込む", latest)
+    run(stale, "switch", "-q", "main")
+    run(stale, "merge", "-q", "-m", "topic を取り込む", topic)
+    run(stale, "switch", "-q", "topic")
+    with pytest.raises(VerificationError) as error:
+        compare(stale, "main", "HEAD", use_merge_base=True)
+    assert error.value.args[0] == MANY_BASES
+    assert main([*CHECK, "--merge-base"]) == 2
+
+
+def test_hint_goes_to_stderr_only(stale: Path, capsys) -> None:
+    assert main(CHECK) == 1
+    captured = capsys.readouterr()
+    assert len(captured.err.splitlines()) == 1
+    assert "--merge-base" in captured.err
+    assert "--merge-base" not in captured.out
+    # 機械向けの形式では、標準エラーに出さず JSON の値で示す。
+    comparison = check_json(capsys, *CHECK)[1]["comparison"]
+    assert comparison == {
+        "base": run(stale, "rev-parse", "main"),
+        "head": run(stale, "rev-parse", "HEAD"),
+        "merge_base": False,
+        "base_diverged": True,
+    }
+    # 共通の祖先と比べる場合と、base が head の祖先である場合は出さない。
+    main([*CHECK, "--merge-base"])
+    main(["check", "--base", "HEAD~1", "--head", "HEAD"])
+    assert capsys.readouterr().err == ""
+
+
+def test_compare_never_prints(stale: Path, capfd) -> None:
+    assert compare(stale, "main", "HEAD").base_diverged is True
+    assert compare(stale, "main", "HEAD", use_merge_base=True).base_diverged is False
+    assert capfd.readouterr() == ("", "")
+
+
+def test_unborn_head_still_compares_directly(stale: Path, capsys) -> None:
+    run(stale, "switch", "-q", "--orphan", "fresh")
+    write(stale, "tests/test_1.py", TEST.format(1))
+    code, payload = check_json(capsys, "check", "--base", "main")
+    assert code == 1
+    assert {f["file"] for f in payload["findings"]} == {"tests/test_2.py"}
+    assert payload["comparison"]["base_diverged"] is False
+    code, payload = check_json(capsys, "check", "--base", "main", "--merge-base")
+    assert code == 2
+    assert "HEAD" in payload["error"]
+
+
+@pytest.mark.parametrize("value", ["--octopus", "--is-ancestor", "--help", "--base=main", "-n"])
+def test_option_like_refs_are_not_options(stale: Path, capsys, value: str) -> None:
+    for base, head in ((value, "HEAD"), ("HEAD", value)):
+        with pytest.raises(VerificationError) as error:
+            merge_base(stale, base, head)
+        assert error.value.args[0] == BAD_GIT
+        assert has_diverged(stale, base, head) is False
+    for args in ([f"--base={value}"], ["--base=main", f"--head={value}"]):
+        for mode in ([], ["--merge-base"]):
+            code, payload = check_json(capsys, "check", *args, *mode)
+            assert code == 2
+            assert value in payload["error"]
+    # 「=」なしでは値と認めず、引数エラーにする。
+    with pytest.raises(SystemExit) as exit_error:
+        main(["check", "--base", value])
+    assert exit_error.value.code == 2
+
+
+def test_existing_option_like_ref_is_compared(stale: Path) -> None:
+    """「-」で始まる名前の参照が実在する場合は、その参照として比較する。"""
+    run(stale, "update-ref", "refs/heads/--octopus", "main")
+    expected = run(stale, "merge-base", "main", "topic")
+    assert merge_base(stale, "--octopus", "topic") == expected
+    assert has_diverged(stale, "--octopus", "topic") is True
+    assert compare(stale, "--octopus", None, use_merge_base=True).base == expected
+
+
+def test_positional_comparison_is_compatible(tmp_path: Path) -> None:
+    value = Comparison(tmp_path, {}, [])
+    assert (value.base, value.head) == ("", None)
+    assert (value.merge_base, value.base_diverged) == (False, False)

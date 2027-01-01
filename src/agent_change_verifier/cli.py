@@ -27,6 +27,9 @@ def main(argv: list[str] | None = None) -> int:
     check = subparsers.add_parser("check", help="差分と受け入れ条件を検証")
     check.add_argument("--base", required=True, help="比較元の Git 参照")
     check.add_argument("--head", help="比較先の Git 参照（省略時は作業ツリー）")
+    check.add_argument(
+        "--merge-base", action="store_true", help="base と head の共通の祖先を比較元にする"
+    )
     check.add_argument("--criteria", type=Path, help="受け入れ条件の TOML")
     check.add_argument("--run-commands", action="store_true", help="条件のコマンド実行を許可")
     check.add_argument("--format", choices=("text", "json"), default="text", help="出力形式")
@@ -36,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         conditions = load(args.criteria) if args.criteria else []
-        comparison = compare(Path.cwd(), args.base, args.head)
+        comparison = compare(Path.cwd(), args.base, args.head, use_merge_base=args.merge_base)
         findings = inspect(comparison.changes)
         results = evaluate(conditions, comparison, args.run_commands)
     except (VerificationError, OSError) as error:
@@ -57,6 +60,12 @@ def main(argv: list[str] | None = None) -> int:
     payload = {
         "passed": not failed,
         "fail_on": args.fail_on,
+        "comparison": {
+            "base": comparison.base,
+            "head": comparison.head,
+            "merge_base": comparison.merge_base,
+            "base_diverged": comparison.base_diverged,
+        },
         "changed_files": [change.path for change in comparison.changes],
         "renamed_files": [{"from": old, "to": new} for old, new in comparison.renames],
         "findings": [asdict(finding) for finding in findings],
@@ -66,6 +75,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.format == "json":
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        if comparison.base_diverged:
+            print(
+                "注意: base に head へ取り込まれていないコミットがあります。"
+                "ブランチの変更だけを検証するには --merge-base を指定してください。",
+                file=sys.stderr,
+            )
         print(f"判定: {'不合格' if failed else '合格'}（変更 {len(comparison.changes)} ファイル）")
         for old, new in comparison.renames:
             print(f"移動: {old} → {new}（移動前の内容と比べて検査）")

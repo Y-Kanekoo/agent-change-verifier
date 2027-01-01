@@ -25,6 +25,9 @@ acv check --base origin/main
 # 2つのコミットの内容を比較
 acv check --base origin/main --head HEAD
 
+# ブランチの変更だけを検証（分岐後に origin/main へ入った変更を除く）
+acv check --base origin/main --head HEAD --merge-base
+
 # 受け入れ条件も確認。command 条件の実行には明示的な許可が必要
 acv check --base origin/main --criteria examples/criteria.toml --run-commands
 
@@ -33,14 +36,15 @@ acv check --base origin/main --fail-on warning --format json
 ```
 
 - `--head` の省略が「作業ツリー」です。文字列の `作業ツリー` を引数には渡しません。
-- 比較は base と head の内容の直接比較です。merge-base や三点比較ではありません。
+- 既定では base と head の内容を直接比較します。分岐後に base へ入ったテストなどは、head で削除されたように見えます。base に head へ取り込まれていないコミットがあると、テキスト形式では標準エラーに案内を1行出します（判定と終了コードは変わりません）。
+- `--merge-base` を付けると、base と head（省略時は `HEAD`）の共通の祖先を比較元にします。共通の祖先がない場合、複数ある場合、履歴が浅くて見つからない場合は終了コード 2 です。直接比較へは切り替えません。GitHub Actions の `actions/checkout` では `fetch-depth: 0` を指定してください。
 - 終了コード: `0`＝指定閾値の問題なし、`1`＝検出・条件不合格、`2`＝入力・Git・ファイル操作エラー。
 - `--fail-on error` が既定です。`warning` を選ぶと error と warning の両方で終了コード 1 になります。
 - `--criteria` を省略すると差分ルールだけを検査します。条件ファイルは自動実行されません。
 - `--run-commands` なしの command 条件は `未実行` / JSON の `not_run` と表示されます。未実行だけでは不合格になりません。受け入れ条件の完全な確認には `--run-commands` と全条件の `passed` を確認してください。
 - 条件ファイルの相対パスは CLI の実行位置基準、条件内のファイルパスはリポジトリのルート基準です。条件ファイル自体は呼び出し側のファイルを読みます（`--head` 内の版は自動選択しません）。
 
-JSON には `passed`、`fail_on`、`changed_files`、`findings`、`criteria`、`commands_not_run` を出力します。検出には `rule_id`、`severity`、`file`、`line`、`message`、`evidence`、条件結果には `id`、`description`、`kind`、`status`、`evidence`、`severity` が入ります。入力エラー時は `passed: false` と `error` を出力します。
+JSON には `passed`、`fail_on`、`comparison`、`changed_files`、`renamed_files`、`findings`、`criteria`、`commands_not_run` を出力します。`comparison` には、実際に比較したコミットの `base` と `head`（作業ツリーの場合は `null`）、`merge_base`（`--merge-base` の有無）、`base_diverged`（直接比較で、head に取り込まれていないコミットが base にあるか）が入ります。検出には `rule_id`、`severity`、`file`、`line`、`message`、`evidence`、条件結果には `id`、`description`、`kind`、`status`、`evidence`、`severity` が入ります。入力エラー時は `passed: false` と `error` を出力します。
 
 ## 検査ルール
 
