@@ -434,3 +434,26 @@ def test_nested_repository_without_commits_is_explained(repo: Path, capsys) -> N
     assert main(["check", "--base", base]) == 2
     assert "nested" in capsys.readouterr().err
     assert not list((repo / ".git").glob("acv-index-*"))
+
+
+# --- 終了コード・差分計算・時間切れ ---
+
+
+def test_unexpected_error_is_not_a_finding(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys, caplog
+) -> None:
+    def broken(*args: object, **options: object) -> None:
+        raise RuntimeError("壊れた")
+
+    monkeypatch.setattr("agent_change_verifier.cli.compare", broken)
+    assert main(["check", "--base", "HEAD"]) == 2
+    assert capsys.readouterr().out == ""
+    assert "RuntimeError" in caplog.text
+
+
+def test_unsupported_files_are_not_diffed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(change: Change) -> None:
+        raise AssertionError(change.path)
+
+    monkeypatch.setattr("agent_change_verifier.rules.added_lines", fail)
+    assert inspect([Change("package-lock.json", "a\n", "b\n", False)]) == []

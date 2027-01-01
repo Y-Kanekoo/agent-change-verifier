@@ -114,8 +114,9 @@ def inspect(changes: list[Change]) -> list[Finding]:
                         1,
                     )
                     emit(rule, old_line, message, f"{old} → {new}（削除前の行番号）")
-        for number, line in added_lines(change):
-            if is_source and SKIP.search(line):
+        # 対応言語のファイルでしか使わないため、ほかでは重い差分計算をしない。
+        for number, line in added_lines(change) if is_source else []:
+            if SKIP.search(line):
                 emit(
                     "TEST_DISABLED",
                     number,
@@ -124,7 +125,7 @@ def inspect(changes: list[Change]) -> list[Finding]:
                 )
             if test and EMPTY_ASSERTION.search(line):
                 emit("EMPTY_ASSERTION", number, "空のアサーションが追加されました。", line.strip())
-            if is_source and SUPPRESSION.search(line):
+            if SUPPRESSION.search(line):
                 emit(
                     "SUPPRESSION_ADDED",
                     number,
