@@ -11,7 +11,7 @@ jobs:
   typecheck:
     kind: typecheck
     stage: static
-    run: "uv run --locked mypy"
+    run: ["uv run --locked mypy", "uv run --locked mypy --platform win32"]
   secrets:
     kind: lint
     stage: static

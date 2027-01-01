@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -22,6 +23,15 @@ class JapaneseParser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return run(argv)
+    except Exception:
+        # Python の既定の終了コード 1 では「検出あり」と区別できない。
+        logging.getLogger(__name__).exception("想定外のエラーが発生しました。")
+        return 2
+
+
+def run(argv: list[str] | None) -> int:
     parser = JapaneseParser(description="エージェントの変更を検証します。")
     subparsers = parser.add_subparsers(dest="action", required=True)
     check = subparsers.add_parser("check", help="差分と受け入れ条件を検証")

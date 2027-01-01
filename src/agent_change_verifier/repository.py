@@ -4,8 +4,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 class VerificationError(Exception):
@@ -20,22 +21,29 @@ UNCERTAIN_BASE = f"共通の祖先を確定できません。{SHALLOW_HINT}"
 MANY_BASES = (
     "共通の祖先が複数あります。最新の base を取り込むか、--base に SHA を指定してください。"
 )
+UNSAFE_PATH = "安全に扱えないファイルパスがあります"
+BAD_OBJECT = "Git のオブジェクトを読み込めません"
+BAD_WORKTREE = "作業ツリーを読み取れません（git add）"
+# シンボリックリンクを表す、tree のモード。
+SYMLINK = "120000"
 
 
 def run_git(
-    root: Path, *args: str, env: dict[str, str] | None = None
+    root: Path, *args: str, env: dict[str, str] | None = None, data: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """Git を実行し、失敗しても例外にせず結果を返す。"""
     command = ["git", "-C", str(root), *args]
     try:
-        return subprocess.run(command, capture_output=True, check=False, env=env)
+        return subprocess.run(command, capture_output=True, check=False, env=env, input=data)
     except ValueError:
         # NUL や、元のバイトに戻せないサロゲートは引数にできない。Git の失敗と同じく扱う。
         return subprocess.CompletedProcess(command, 128, b"", b"")
 
 
-def git(root: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
-    result = run_git(root, *args, env=env)
+def git(
+    root: Path, *args: str, env: dict[str, str] | None = None, data: bytes | None = None
+) -> bytes:
+    result = run_git(root, *args, env=env, data=data)
     if result.returncode:
         raise VerificationError(BAD_GIT)
     return result.stdout
@@ -111,35 +119,165 @@ def has_diverged(root: Path, base: str, head: str) -> bool:
     return result.returncode == 1
 
 
+def is_git_dir(part: str) -> bool:
+    """.git として開かれる名前か。NTFS は末尾の点・空白とストリーム名を無視する。"""
+    return part.split(":", 1)[0].rstrip(". ").lower() in {".git", "git~1"}
+
+
 def safe_path(name: str) -> bool:
-    path = Path(name)
-    return not path.is_absolute() and ".." not in path.parts and ".git" not in path.parts
+    """実行中の OS によらず、リポジトリの外や .git を指しうる名前を拒否する。"""
+    if "\x00" in name or "\\" in name or PureWindowsPath(name).drive:
+        return False
+    # pathlib は空の要素と「.」を取り除くため、自分で分ける。先頭と末尾の / は空の要素になる。
+    return not any(part in {"", ".", ".."} or is_git_dir(part) for part in name.split("/"))
 
 
-def snapshot(root: Path, ref: str | None) -> dict[str, bytes]:
-    if ref is not None:
-        names = git(root, "ls-tree", "-rz", "--name-only", "--end-of-options", ref).split(b"\0")
-    else:
-        names = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(
-            b"\0"
-        )
-    files: dict[str, bytes] = {}
-    for raw in names:
-        if not raw:
+def snapshot(root: Path, ref: str) -> dict[str, str]:
+    """コミットか tree にある通常のファイルの {パス: オブジェクト ID}。
+
+    サブモジュールとシンボリックリンクはファイルとして扱わない。
+    """
+    entries: dict[str, str] = {}
+    for record in git(root, "ls-tree", "-rz", "--full-tree", "--end-of-options", ref).split(b"\0"):
+        if not record:
             continue
+        # 名前にもタブを使えるため、最初のタブだけで分ける。
+        header, raw = record.split(b"\t", 1)
+        mode, kind, oid = header.decode("ascii").split()
         name = raw.decode("utf-8", errors="surrogateescape")
         if not safe_path(name):
-            raise VerificationError("安全に扱えないファイルパスがあります。")
-        if ref is not None:
-            # サブモジュールはファイルとして扱わない。
-            kind = git(root, "cat-file", "-t", "--end-of-options", f"{ref}:{name}").strip()
-            if kind == b"blob":
-                files[name] = git(root, "show", "--end-of-options", f"{ref}:{name}", "--")
-        else:
-            path = root / name
-            if path.is_file() and not path.is_symlink():
-                files[name] = path.read_bytes()
+            raise VerificationError(f"{UNSAFE_PATH}: {printable(name)}")
+        if kind == "blob" and mode != SYMLINK:
+            entries[name] = oid
+    return entries
+
+
+def read_blobs(root: Path, oids: set[str]) -> dict[str, bytes]:
+    """{オブジェクト ID: 内容}。ファイル数によらず、1回の cat-file --batch で読む。
+
+    ID の一覧は一時ファイルで渡す。パイプで渡すと、書き込みと読み取りが互いを待って止まりうる。
+    """
+    if not oids:
+        return {}
+    contents: dict[str, bytes] = {}
+    with tempfile.TemporaryFile() as request:
+        request.write("".join(f"{oid}\n" for oid in sorted(oids)).encode("ascii"))
+        request.seek(0)
+        with subprocess.Popen(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            stdin=request,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            assert process.stdout is not None
+            try:
+                for oid in sorted(oids):
+                    # 正常なら「ID blob サイズ」。読めない場合は「ID missing」など。
+                    header = process.stdout.readline().split()
+                    if (
+                        len(header) != 3
+                        or header[:2] != [oid.encode("ascii"), b"blob"]
+                        or not header[2].isdigit()
+                    ):
+                        raise VerificationError(f"{BAD_OBJECT}: {oid}")
+                    size = int(header[2])
+                    data = process.stdout.read(size)
+                    if len(data) != size or process.stdout.read(1) != b"\n":
+                        raise VerificationError(f"{BAD_OBJECT}: {oid}")
+                    contents[oid] = data
+                if process.stdout.read(1):
+                    raise VerificationError(BAD_GIT)
+            except BaseException:
+                process.kill()
+                raise
+        if process.returncode:
+            raise VerificationError(BAD_GIT)
+    return contents
+
+
+def read_disk(root: Path, names: Iterable[str]) -> dict[str, bytes]:
+    """作業ツリーにある通常のファイルの {パス: 内容}。改行などの変換はしない。"""
+    files: dict[str, bytes] = {}
+    for name in names:
+        path = root / name
+        if path.is_file() and not path.is_symlink():
+            files[name] = path.read_bytes()
     return files
+
+
+def expected_on_disk(root: Path, names: list[bytes]) -> set[bytes]:
+    """names のうち、ディスクにあるはずのもの。sparse-checkout の範囲外のファイルだけを除く。"""
+    sparse = run_git(root, "config", "--bool", "core.sparseCheckout")
+    if sparse.returncode or sparse.stdout.strip() != b"true":
+        return set(names)
+    data = b"".join(name + b"\0" for name in names)
+    matched = run_git(root, "sparse-checkout", "check-rules", "-z", data=data)
+    if matched.returncode == 129:
+        # Git 2.41 未満には check-rules がない。範囲が分からないため、削除と扱わない。
+        return set()
+    if matched.returncode:
+        # 範囲の定義がない場合など。除外と確かめられないファイルは、見逃さないよう削除と扱う。
+        return set(names)
+    return set(names).intersection(matched.stdout.split(b"\0"))
+
+
+def unhide_changes(root: Path, env: dict[str, str]) -> None:
+    """git add が変更を読み飛ばす目印を、一時インデックスから外す。
+
+    assume-unchanged と skip-worktree の付いたファイルは、変更しても git add の対象にならない。
+    ただし、sparse-checkout の範囲外でディスクにないファイルは、削除と扱わないために残す。
+    """
+    assumed: list[bytes] = []
+    skipped: list[bytes] = []
+    absent: list[bytes] = []
+    for record in git(root, "ls-files", "-v", "-z", env=env).split(b"\0"):
+        tag, name = record[:1], record[2:]
+        if tag.islower():
+            assumed.append(name)
+        if tag.upper() == b"S":
+            exists = os.path.lexists(root / os.fsdecode(name))
+            (skipped if exists else absent).append(name)
+    if absent:
+        skipped += sorted(expected_on_disk(root, absent))
+    for option, names in (("--no-assume-unchanged", assumed), ("--no-skip-worktree", skipped)):
+        if names:
+            git(
+                root,
+                *("update-index", option, "-z", "--stdin"),
+                env=env,
+                data=b"".join(name + b"\0" for name in names),
+            )
+
+
+def write_worktree(root: Path) -> str:
+    """未追跡を含む作業ツリーを tree にし、その ID を返す。
+
+    一時インデックスへ登録するため、本来のインデックスと作業ツリーは変更しない。
+    """
+    git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir")).strip())
+    handle, name = tempfile.mkstemp(prefix="acv-index-", dir=git_dir)
+    os.close(handle)
+    temporary = Path(name)
+    try:
+        path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "index")
+        index = Path(os.fsdecode(path).strip())
+        if index.is_file():
+            # Git は、インデックスの更新時刻以後に変わったファイルだけ内容を比べ直す。
+            # コピーの時刻が新しいと、登録と同じ秒に同じ長さで書き換えた変更を見逃す。
+            st = index.stat()
+            shutil.copyfile(index, temporary)
+            os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
+        else:
+            temporary.unlink()
+        env = {**os.environ, "GIT_INDEX_FILE": str(temporary)}
+        unhide_changes(root, env)
+        added = run_git(root, "add", "-A", "--sparse", env=env)
+        if added.returncode:
+            reason = added.stderr.decode("utf-8", errors="surrogateescape").splitlines()
+            raise VerificationError(f"{BAD_WORKTREE}: {' / '.join(map(printable, reason))[:500]}")
+        return git(root, "write-tree", env=env).decode().strip()
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 RENAME_DIFF = ("diff", "-z", "--name-status", "-M", "--diff-filter=R", "--no-ext-diff")
@@ -164,29 +302,8 @@ def parse_renames(output: bytes) -> dict[str, str]:
 
 def renames(root: Path, base: str, head: str | None) -> dict[str, str]:
     """Git の rename 検出（既定の類似度 50%）で、移動・改名されたファイルを返す。"""
-    if head is not None:
-        return parse_renames(git(root, *RENAME_DIFF, "--end-of-options", base, head, "--"))
-    # 作業ツリーは未追跡ファイルも比較対象なので、一時インデックスへ登録して比較する。
-    # 本来のインデックスと作業ツリーは変更しない。
-    git_dir = Path(git(root, "rev-parse", "--absolute-git-dir").decode().strip())
-    handle, name = tempfile.mkstemp(prefix="acv-index-", dir=git_dir)
-    os.close(handle)
-    temporary = Path(name)
-    try:
-        index = Path(
-            git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
-        )
-        if index.is_file():
-            shutil.copyfile(index, temporary)
-        else:
-            temporary.unlink()
-        env = {**os.environ, "GIT_INDEX_FILE": str(temporary)}
-        git(root, "add", "-A", "--", ".", env=env)
-        return parse_renames(
-            git(root, *RENAME_DIFF, "--cached", "--end-of-options", base, "--", env=env)
-        )
-    finally:
-        temporary.unlink(missing_ok=True)
+    target = head if head is not None else write_worktree(root)
+    return parse_renames(git(root, *RENAME_DIFF, "--end-of-options", base, target, "--"))
 
 
 @dataclass(frozen=True)
@@ -218,7 +335,7 @@ class Comparison:
 
 
 def compare(cwd: Path, base: str, head: str | None, *, use_merge_base: bool = False) -> Comparison:
-    root = Path(git(cwd, "rev-parse", "--show-toplevel").decode().strip())
+    root = Path(os.fsdecode(git(cwd, "rev-parse", "--show-toplevel")).strip())
     base_commit = resolve(root, base)
     head_commit = resolve(root, head) if head is not None else None
     base_diverged = False
@@ -226,40 +343,47 @@ def compare(cwd: Path, base: str, head: str | None, *, use_merge_base: bool = Fa
         base_commit = merge_base(root, base_commit, head_commit or resolve(root, "HEAD"))
     else:
         base_diverged = has_diverged(root, base_commit, head_commit or "HEAD")
-    before = snapshot(root, base_commit)
-    after = snapshot(root, head_commit)
+    # 作業ツリーも tree にそろえ、2つのコミットの比較と同じ処理にする。
+    target = head_commit if head_commit is not None else write_worktree(root)
+    before, after = snapshot(root, base_commit), snapshot(root, target)
     moved = {
         old: new
-        for old, new in renames(root, base_commit, head_commit).items()
+        for old, new in renames(root, base_commit, target).items()
         if old in before and old not in after and new in after and new not in before
     }
     origin = {new: old for old, new in moved.items()}
+    # ID が同じなら内容も同じなので、比較元は変更のあったファイルだけを読む。
+    changed = [
+        name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
+    ]
+    needed = {side[name] for side in (before, after) for name in changed if name in side}
+    if head_commit is not None:
+        needed |= set(after.values())
+    contents = read_blobs(root, needed)
 
-    def decode(data: bytes | None) -> str:
-        return (data or b"").decode("utf-8", errors="replace")
+    def decode(oid: str | None) -> str:
+        return contents[oid].decode("utf-8", errors="replace") if oid is not None else ""
 
-    changes: list[Change] = []
-    for name in sorted(before.keys() | after.keys()):
-        if name in origin:
-            source = origin[name]
-            changes.append(
-                Change(
-                    name, decode(before[source]), decode(after[name]), False, renamed_from=source
-                )
-            )
-        elif before.get(name) != after.get(name):
-            changes.append(
-                Change(
-                    name,
-                    decode(before.get(name)),
-                    decode(after.get(name)),
-                    name not in after,
-                    renamed_to=moved.get(name),
-                )
-            )
+    changes = [
+        Change(
+            name,
+            decode(before.get(origin.get(name, name))),
+            decode(after.get(name)),
+            name not in after,
+            renamed_from=origin.get(name),
+            renamed_to=moved.get(name),
+        )
+        for name in changed
+    ]
+    # 作業ツリーの場合、条件のコマンドには変換前のディスクの内容を渡す。
+    files = (
+        {name: contents[oid] for name, oid in after.items()}
+        if head_commit is not None
+        else read_disk(root, after)
+    )
     return Comparison(
         root,
-        after,
+        files,
         changes,
         base=base_commit,
         head=head_commit,
