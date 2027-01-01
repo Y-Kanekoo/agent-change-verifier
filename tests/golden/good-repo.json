@@ -1,0 +1,62 @@
+{
+  "passed": true,
+  "fail_on": "error",
+  "changed_files": [
+    "README.md",
+    "src/app.py",
+    "tests/test_added.py"
+  ],
+  "renamed_files": [],
+  "findings": [],
+  "criteria": [
+    {
+      "id": "exists",
+      "description": "README が存在する",
+      "kind": "file_exists",
+      "status": "passed",
+      "evidence": "対象: README.md",
+      "severity": "error"
+    },
+    {
+      "id": "contains",
+      "description": "完了と記載されている",
+      "kind": "file_contains",
+      "status": "passed",
+      "evidence": "対象: README.md / 正規表現: 完了",
+      "severity": "error"
+    },
+    {
+      "id": "touch",
+      "description": "実装を変更する",
+      "kind": "diff_touches",
+      "status": "passed",
+      "evidence": "glob: src/* / 一致: src/app.py",
+      "severity": "error"
+    },
+    {
+      "id": "keep",
+      "description": "ライセンスを維持する",
+      "kind": "diff_not_touches",
+      "status": "passed",
+      "evidence": "glob: LICENSE / 一致: なし",
+      "severity": "error"
+    },
+    {
+      "id": "tests",
+      "description": "テストを追加する",
+      "kind": "test_added_for",
+      "status": "passed",
+      "evidence": "対象変更: あり / テスト追加・変更: あり",
+      "severity": "error"
+    },
+    {
+      "id": "cmd",
+      "description": "コマンド条件",
+      "kind": "command",
+      "status": "not_run",
+      "evidence": "未実行（--run-commands が必要です）",
+      "severity": "error"
+    }
+  ],
+  "commands_not_run": 1
+}

@@ -8,19 +8,30 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
+from .catalog import DEFAULT_LANG, ERRORS, Lang, Text, render, validate_lang
+
 
 class VerificationError(Exception):
     """入力やリポジトリの検証に失敗した。"""
 
+    def __init__(self, message: str | Text, **values: object) -> None:
+        self.template = message
+        self.values = values
+        super().__init__(self.localized(DEFAULT_LANG))
 
-BAD_GIT = "Git コマンドに失敗しました。参照とリポジトリを確認してください。"
-SHALLOW_HINT = "浅いクローンです。fetch-depth: 0 で履歴を取得してください。"
-NO_BASE = "比較元と比較先に共通の祖先がありません。"
-NO_BASE_SHALLOW = f"共通の祖先が見つかりません。{SHALLOW_HINT}"
-UNCERTAIN_BASE = f"共通の祖先を確定できません。{SHALLOW_HINT}"
-MANY_BASES = (
-    "共通の祖先が複数あります。最新の base を取り込むか、--base に SHA を指定してください。"
-)
+    def localized(self, lang: Lang) -> str:
+        resolved = validate_lang(lang)
+        if isinstance(self.template, Text):
+            return render(self.template, resolved, **self.values)
+        return self.template
+
+
+BAD_GIT = ERRORS["bad_git"].ja
+SHALLOW_HINT = ERRORS["shallow_hint"].ja
+NO_BASE = ERRORS["no_base"].ja
+NO_BASE_SHALLOW = ERRORS["no_base_shallow"].ja
+UNCERTAIN_BASE = ERRORS["uncertain_base"].ja
+MANY_BASES = ERRORS["many_bases"].ja
 UNSAFE_PATH = "安全に扱えないファイルパスがあります"
 BAD_OBJECT = "Git のオブジェクトを読み込めません"
 BAD_WORKTREE = "作業ツリーを読み取れません（git add）"
@@ -45,7 +56,7 @@ def git(
 ) -> bytes:
     result = run_git(root, *args, env=env, data=data)
     if result.returncode:
-        raise VerificationError(BAD_GIT)
+        raise VerificationError(ERRORS["bad_git"])
     return result.stdout
 
 
@@ -72,8 +83,8 @@ def resolve(root: Path, ref: str) -> str:
     commit = result.stdout.decode().strip()
     # 「^HEAD」のような否定の指定は成功し、「^SHA」が返る。
     if result.returncode or commit.startswith("^"):
-        hint = SHALLOW_HINT if is_shallow(root) else ""
-        raise VerificationError(f"参照 {printable(ref)} を解決できません。{hint}")
+        key = "resolve_ref_shallow" if is_shallow(root) else "resolve_ref"
+        raise VerificationError(ERRORS[key], ref=printable(ref))
     return commit
 
 
@@ -100,16 +111,18 @@ def merge_base(root: Path, base: str, head: str) -> str:
     """base と head の共通の祖先。1つに決まらない場合はエラーにする。"""
     result = run_git(root, "merge-base", "--all", "--end-of-options", base, head)
     if result.returncode not in (0, 1):
-        raise VerificationError(BAD_GIT)
+        raise VerificationError(ERRORS["bad_git"])
     found = result.stdout.decode().split()
     if not found:
-        raise VerificationError(NO_BASE_SHALLOW if is_shallow(root) else NO_BASE)
+        raise VerificationError(
+            ERRORS["no_base_shallow"] if is_shallow(root) else ERRORS["no_base"]
+        )
     if len(found) > 1:
         # 1つを選ぶと、選び方によってテストの削除を見逃しうる。
-        raise VerificationError(MANY_BASES)
+        raise VerificationError(ERRORS["many_bases"])
     if has_hidden_history(root, base, head, found[0]):
         # 古い祖先と比べると、その後に base へ入ったテストの削除を見逃しうる。
-        raise VerificationError(UNCERTAIN_BASE)
+        raise VerificationError(ERRORS["uncertain_base"])
     return found[0]
 
 
@@ -146,7 +159,7 @@ def snapshot(root: Path, ref: str) -> dict[str, str]:
         mode, kind, oid = header.decode("ascii").split()
         name = raw.decode("utf-8", errors="surrogateescape")
         if not safe_path(name):
-            raise VerificationError(f"{UNSAFE_PATH}: {printable(name)}")
+            raise VerificationError(ERRORS["unsafe_path"], path=printable(name))
         if kind == "blob" and mode != SYMLINK:
             entries[name] = oid
     return entries
@@ -179,19 +192,19 @@ def read_blobs(root: Path, oids: set[str]) -> dict[str, bytes]:
                         or header[:2] != [oid.encode("ascii"), b"blob"]
                         or not header[2].isdigit()
                     ):
-                        raise VerificationError(f"{BAD_OBJECT}: {oid}")
+                        raise VerificationError(ERRORS["bad_object"], oid=oid)
                     size = int(header[2])
                     data = process.stdout.read(size)
                     if len(data) != size or process.stdout.read(1) != b"\n":
-                        raise VerificationError(f"{BAD_OBJECT}: {oid}")
+                        raise VerificationError(ERRORS["bad_object"], oid=oid)
                     contents[oid] = data
                 if process.stdout.read(1):
-                    raise VerificationError(BAD_GIT)
+                    raise VerificationError(ERRORS["bad_git"])
             except BaseException:
                 process.kill()
                 raise
         if process.returncode:
-            raise VerificationError(BAD_GIT)
+            raise VerificationError(ERRORS["bad_git"])
     return contents
 
 
@@ -274,7 +287,9 @@ def write_worktree(root: Path) -> str:
         added = run_git(root, "add", "-A", "--sparse", env=env)
         if added.returncode:
             reason = added.stderr.decode("utf-8", errors="surrogateescape").splitlines()
-            raise VerificationError(f"{BAD_WORKTREE}: {' / '.join(map(printable, reason))[:500]}")
+            raise VerificationError(
+                ERRORS["bad_worktree"], reason=" / ".join(map(printable, reason))[:500]
+            )
         return git(root, "write-tree", env=env).decode().strip()
     finally:
         temporary.unlink(missing_ok=True)

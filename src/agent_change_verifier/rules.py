@@ -4,7 +4,8 @@ import difflib
 import re
 from pathlib import PurePosixPath
 
-from .models import Finding, Severity
+from .catalog import CATALOG, DEFAULT_LANG, UI, Lang, render, validate_lang
+from .models import Finding
 from .repository import Change
 
 # 対応言語はこの表に追加できる。
@@ -70,19 +71,21 @@ def thresholds(text: str) -> dict[tuple[str, int], tuple[float, int, str]]:
     return values
 
 
-def inspect(changes: list[Change]) -> list[Finding]:
+def inspect(changes: list[Change], *, lang: Lang = DEFAULT_LANG) -> list[Finding]:
+    resolved = validate_lang(lang)
     findings: list[Finding] = []
     for change in changes:
 
         def emit(
-            rule: str,
+            rule_id: str,
             line: int,
-            message: str,
             evidence: str,
-            severity: Severity = "error",
             path: str = change.path,
         ) -> None:
-            findings.append(Finding(rule, severity, path, line, message, evidence))
+            rule = CATALOG[rule_id]
+            findings.append(
+                Finding(rule_id, rule.severity, path, line, rule.message.get(resolved), evidence)
+            )
 
         if change.renamed_to is not None and not (
             is_test(change.path) and not is_test(change.renamed_to)
@@ -94,16 +97,16 @@ def inspect(changes: list[Change]) -> list[Finding]:
         test = is_test(change.path)
         if test and change.deleted:
             evidence = (
-                f"{change.renamed_to} へ移動（テストとして検出されないパス）"
+                render(UI["evidence_moved_out"], resolved, new=change.renamed_to)
                 if change.renamed_to is not None
-                else "削除前のファイル全体"
+                else UI["evidence_deleted_file"].get(resolved)
             )
-            emit("TEST_FILE_DELETED", 1, "テストファイルが削除されました。", evidence)
+            emit("TEST_FILE_DELETED", 1, evidence)
         if test:
             pattern = TEST_PATTERNS[PurePosixPath(change.path).suffix]
-            for rule, expression, message in (
-                ("TEST_COUNT_DECREASED", pattern, "テストケース数が減少しました。"),
-                ("ASSERTION_DECREASED", ASSERTION.pattern, "アサーション数が減少しました。"),
+            for rule_id, expression in (
+                ("TEST_COUNT_DECREASED", pattern),
+                ("ASSERTION_DECREASED", ASSERTION.pattern),
             ):
                 old = len(re.findall(expression, change.before, re.MULTILINE))
                 new = len(re.findall(expression, change.after, re.MULTILINE))
@@ -113,36 +116,23 @@ def inspect(changes: list[Change]) -> list[Finding]:
                         (i for i, value in enumerate(old_lines, 1) if re.search(expression, value)),
                         1,
                     )
-                    emit(rule, old_line, message, f"{old} → {new}（削除前の行番号）")
+                    emit(
+                        rule_id,
+                        old_line,
+                        render(UI["evidence_count_decreased"], resolved, old=old, new=new),
+                    )
         # 対応言語のファイルでしか使わないため、ほかでは重い差分計算をしない。
         for number, line in added_lines(change) if is_source else []:
             if SKIP.search(line):
-                emit(
-                    "TEST_DISABLED",
-                    number,
-                    "テストの無効化・実行限定が追加されました。",
-                    line.strip(),
-                )
+                emit("TEST_DISABLED", number, line.strip())
             if test and EMPTY_ASSERTION.search(line):
-                emit("EMPTY_ASSERTION", number, "空のアサーションが追加されました。", line.strip())
+                emit("EMPTY_ASSERTION", number, line.strip())
             if SUPPRESSION.search(line):
-                emit(
-                    "SUPPRESSION_ADDED",
-                    number,
-                    "lint・型検査の抑制が追加されました。",
-                    line.strip(),
-                    "warning",
-                )
+                emit("SUPPRESSION_ADDED", number, line.strip())
         old_thresholds = thresholds(change.before)
         for key, (value, number, source) in thresholds(change.after).items():
             if key in old_thresholds and value < old_thresholds[key][0]:
-                emit("COVERAGE_LOWERED", number, "カバレッジ閾値が引き下げられました。", source)
+                emit("COVERAGE_LOWERED", number, source)
         if change.path.endswith((".snap", ".snapshot")):
-            emit(
-                "SNAPSHOT_UPDATED",
-                1,
-                "スナップショットの期待値が変更されました。",
-                "差分を人間が確認してください。",
-                "warning",
-            )
+            emit("SNAPSHOT_UPDATED", 1, UI["evidence_snapshot"].get(resolved))
     return findings

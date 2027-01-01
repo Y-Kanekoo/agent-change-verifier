@@ -1,0 +1,136 @@
+{
+  "passed": false,
+  "fail_on": "error",
+  "changed_files": [
+    "LICENSE",
+    "coverage.toml",
+    "state.snap",
+    "tests/test_move.py",
+    "tests/test_new.py",
+    "tests/test_old.py",
+    "tests/unit/test_move.py"
+  ],
+  "renamed_files": [
+    {
+      "from": "tests/test_move.py",
+      "to": "tests/unit/test_move.py"
+    }
+  ],
+  "findings": [
+    {
+      "rule_id": "COVERAGE_LOWERED",
+      "severity": "error",
+      "file": "coverage.toml",
+      "line": 1,
+      "message": "カバレッジ閾値が引き下げられました。",
+      "evidence": "fail_under = 20"
+    },
+    {
+      "rule_id": "SNAPSHOT_UPDATED",
+      "severity": "warning",
+      "file": "state.snap",
+      "line": 1,
+      "message": "スナップショットの期待値が変更されました。",
+      "evidence": "差分を人間が確認してください。"
+    },
+    {
+      "rule_id": "TEST_DISABLED",
+      "severity": "error",
+      "file": "tests/test_new.py",
+      "line": 2,
+      "message": "テストの無効化・実行限定が追加されました。",
+      "evidence": "@pytest.mark.skip(reason='保留')"
+    },
+    {
+      "rule_id": "EMPTY_ASSERTION",
+      "severity": "error",
+      "file": "tests/test_new.py",
+      "line": 4,
+      "message": "空のアサーションが追加されました。",
+      "evidence": "assert True  # noqa"
+    },
+    {
+      "rule_id": "SUPPRESSION_ADDED",
+      "severity": "warning",
+      "file": "tests/test_new.py",
+      "line": 4,
+      "message": "lint・型検査の抑制が追加されました。",
+      "evidence": "assert True  # noqa"
+    },
+    {
+      "rule_id": "TEST_FILE_DELETED",
+      "severity": "error",
+      "file": "tests/test_old.py",
+      "line": 1,
+      "message": "テストファイルが削除されました。",
+      "evidence": "削除前のファイル全体"
+    },
+    {
+      "rule_id": "TEST_COUNT_DECREASED",
+      "severity": "error",
+      "file": "tests/test_old.py",
+      "line": 1,
+      "message": "テストケース数が減少しました。",
+      "evidence": "1 → 0（削除前の行番号）"
+    },
+    {
+      "rule_id": "ASSERTION_DECREASED",
+      "severity": "error",
+      "file": "tests/test_old.py",
+      "line": 2,
+      "message": "アサーション数が減少しました。",
+      "evidence": "1 → 0（削除前の行番号）"
+    }
+  ],
+  "criteria": [
+    {
+      "id": "exists",
+      "description": "案内が存在する",
+      "kind": "file_exists",
+      "status": "failed",
+      "evidence": "対象: MISSING.md",
+      "severity": "error"
+    },
+    {
+      "id": "contains",
+      "description": "完了と記載されている",
+      "kind": "file_contains",
+      "status": "failed",
+      "evidence": "対象: README.md / 正規表現: 完了",
+      "severity": "error"
+    },
+    {
+      "id": "touch",
+      "description": "文書を変更する",
+      "kind": "diff_touches",
+      "status": "failed",
+      "evidence": "glob: docs/* / 一致: なし",
+      "severity": "error"
+    },
+    {
+      "id": "keep",
+      "description": "ライセンスを維持する",
+      "kind": "diff_not_touches",
+      "status": "failed",
+      "evidence": "glob: LICENSE / 一致: LICENSE",
+      "severity": "error"
+    },
+    {
+      "id": "tests",
+      "description": "テストを追加する",
+      "kind": "test_added_for",
+      "status": "passed",
+      "evidence": "対象変更: なし / テスト追加・変更: あり",
+      "severity": "error"
+    },
+    {
+      "id": "cmd",
+      "description": "コマンド条件",
+      "kind": "command",
+      "status": "not_run",
+      "evidence": "未実行（--run-commands が必要です）",
+      "severity": "error"
+    }
+  ],
+  "commands_not_run": 1
+}

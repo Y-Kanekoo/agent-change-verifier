@@ -1,0 +1,201 @@
+name: "Agent Change Verifier"
+description: "Catch deleted, skipped or weakened tests and unmet acceptance criteria in pull requests, with SARIF output"
+author: "Y-Kanekoo"
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  base:
+    description: "Base ref. Empty uses the base commit of the pull request or merge group / 比較元"
+    required: false
+    default: ""
+  head:
+    description: "Head ref. Empty uses the head commit of the pull request or merge group / 比較先"
+    required: false
+    default: ""
+  merge-base:
+    description: "Compare from the merge base, so new commits on the base branch are ignored / 共通の祖先と比較"
+    required: false
+    default: "true"
+  criteria:
+    description: "Acceptance criteria TOML, relative to the workspace / 受け入れ条件"
+    required: false
+    default: ""
+  run-commands:
+    description: "Run command criteria. Not a sandbox; use only with trusted code / コマンド条件を実行"
+    required: false
+    default: "false"
+  fail-on:
+    description: "Lowest severity that fails the check: error or warning / 不合格とする重大度"
+    required: false
+    default: "error"
+  fail-on-findings:
+    description: "Fail the step on a failed check. Execution errors always fail / 不合格のとき失敗させるか"
+    required: false
+    default: "true"
+  format:
+    description: "Log format: text or json / ログの出力形式"
+    required: false
+    default: "text"
+  lang:
+    description: "Language of messages: en or ja / 表示言語"
+    required: false
+    default: "en"
+  sarif-file:
+    description: "Where to write SARIF. Empty writes to the runner's temporary directory / SARIF の出力先"
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: "0: passed, 1: failed, 2: execution error / 検査の終了コード"
+    value: ${{ steps.check.outputs.exit-code }}
+  sarif-path:
+    description: "Path of the SARIF file, or empty after an execution error / 出力した SARIF のパス"
+    value: ${{ steps.check.outputs.sarif-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+        update-environment: false
+    - id: check
+      shell: bash
+      env:
+        ACV_PYTHON: ${{ steps.python.outputs.python-path }}
+        ACV_SOURCE: ${{ github.action_path }}/src
+        ACV_EVENT: ${{ github.event_name }}
+        ACV_EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        ACV_EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        ACV_EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        ACV_REPOSITORY: ${{ github.repository }}
+        ACV_EVENT_HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        ACV_BASE: ${{ inputs.base }}
+        ACV_HEAD: ${{ inputs.head }}
+        ACV_MERGE_BASE: ${{ inputs.merge-base }}
+        ACV_CRITERIA: ${{ inputs.criteria }}
+        ACV_RUN_COMMANDS: ${{ inputs.run-commands }}
+        ACV_FAIL_ON: ${{ inputs.fail-on }}
+        ACV_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        ACV_FORMAT: ${{ inputs.format }}
+        ACV_LANG: ${{ inputs.lang }}
+        ACV_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        code=0
+        # 入力の値は表示しない。引数には固定の文だけを渡す。
+        say() { if [ "$ACV_LANG" = ja ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+        reject() { printf '::error title=agent-change-verifier::%s\n' "$(say "$1" "$2")"; code=2; }
+        one_of() { # 名前、値、許可する値...
+          local name="$1" value="$2" allowed; shift 2
+          for allowed in "$@"; do if [ "$value" = "$allowed" ]; then return 0; fi; done
+          reject "$name must be one of: $*" "$name には次のいずれかを指定してください: $*"
+        }
+        one_of merge-base "$ACV_MERGE_BASE" true false
+        one_of run-commands "$ACV_RUN_COMMANDS" true false
+        one_of fail-on "$ACV_FAIL_ON" error warning
+        one_of fail-on-findings "$ACV_FAIL_ON_FINDINGS" true false
+        one_of format "$ACV_FORMAT" text json
+        one_of lang "$ACV_LANG" en ja
+        # 改行は GITHUB_OUTPUT とログのコマンドへ行を追加できるため、拒否する。
+        case "$ACV_BASE$ACV_HEAD$ACV_CRITERIA$ACV_SARIF_FILE" in
+          *$'\n'* | *$'\r'*) reject "base, head, criteria and sarif-file must not contain line breaks" "base、head、criteria、sarif-file に改行を含めることはできません" ;;
+        esac
+        if [ "$ACV_RUN_COMMANDS" = true ]; then
+          # 権限の強いイベント（pull_request_target、workflow_run、issue_comment など）を、許可の一覧で防ぐ。
+          case "$ACV_EVENT" in
+            push | pull_request | merge_group | schedule | workflow_dispatch) ;;
+            *) reject "run-commands is not allowed for this event" "このイベントでは run-commands を使えません" ;;
+          esac
+          # fork の PR は、リポジトリ内の条件ファイルを書き換えて任意のコマンドを指定できる。
+          # 解決前（論理パス）と解決後（realpath）の両方で、自身や親がワークスペースと同じなら拒否する。
+          if [ "$code" -eq 0 ] && [ "$ACV_EVENT" = pull_request ] && [ "$ACV_EVENT_HEAD_REPO" != "$ACV_REPOSITORY" ] && [ -n "$ACV_CRITERIA" ]; then
+            check_rc=0
+            "$ACV_PYTHON" -I -c 'import os, sys; from pathlib import Path; p, w = sys.argv[1:]; q = [d for x in (os.path.abspath(p), os.path.realpath(p)) for d in (Path(x), *Path(x).parents)]; sys.exit(10 if any(d.exists() and d.samefile(w) for d in q) else 0)' "$ACV_CRITERIA" . || check_rc=$?
+            if [ "$check_rc" -eq 10 ]; then
+              reject "run-commands on fork pull requests needs a criteria file outside the workspace" "fork の PR で run-commands を使うには、ワークスペースの外にある条件ファイルが必要です"
+            elif [ "$check_rc" -ne 0 ]; then
+              reject "The check could not run. Could not start Python" "検査を実行できませんでした。Python を起動できません"
+            fi
+          fi
+        fi
+        tmp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+        if [ ! -d "$tmp_dir" ]; then reject "the temporary directory does not exist" "一時ディレクトリがありません"; fi
+        base="${ACV_BASE:-$ACV_EVENT_BASE}"
+        head="${ACV_HEAD:-$ACV_EVENT_HEAD}"
+        # base.sha は、PR が取り込んだ最新の main より古い場合がある。ブランチの先端があれば優先する。
+        # 共通の祖先は main が進んでも変わらないため、再実行の結果も変わらない。
+        tip="refs/remotes/origin/$ACV_EVENT_BASE_REF"
+        if [ "$ACV_MERGE_BASE" = true ] && [ -z "$ACV_BASE" ] && [ -n "$ACV_EVENT_BASE_REF" ] &&
+          git rev-parse --quiet --verify --end-of-options "$tip^{commit}" > /dev/null 2>/dev/null; then
+          base="$tip"
+        fi
+        if [ -z "$base" ]; then reject "base is required for events other than pull_request and merge_group" "pull_request と merge_group 以外のイベントでは base が必要です"; fi
+
+        sarif=""
+        if [ "$code" -eq 0 ]; then
+          random() {
+            local value=""
+            value="$("$ACV_PYTHON" -I -c 'import secrets; print(secrets.token_hex(16))' | tr -d '\r')" || return 1
+            [[ "$value" =~ ^[0-9a-f]{32}$ ]] || return 1
+            printf '%s' "$value"
+          }
+          token=""
+          suffix=""
+          if ! token="$(random)"; then
+            reject "The check could not run. Could not start Python" "検査を実行できませんでした。Python を起動できません"
+          elif [ -n "$ACV_SARIF_FILE" ]; then
+            target="$ACV_SARIF_FILE"
+          elif suffix="$(random)"; then
+            target="$tmp_dir/agent-change-verifier-$suffix.sarif"
+          else
+            reject "The check could not run. Could not start Python" "検査を実行できませんでした。Python を起動できません"
+          fi
+        fi
+        if [ "$code" -eq 0 ]; then
+          args=(check "--base=$base" "--format=$ACV_FORMAT" "--fail-on=$ACV_FAIL_ON" "--lang=$ACV_LANG" "--sarif-file=$target")
+          if [ -n "$head" ]; then args+=("--head=$head"); fi
+          if [ "$ACV_MERGE_BASE" = true ]; then args+=(--merge-base); fi
+          if [ -n "$ACV_CRITERIA" ]; then args+=("--criteria=$ACV_CRITERIA"); fi
+          if [ "$ACV_RUN_COMMANDS" = true ]; then args+=(--run-commands); fi
+          # 検査結果には PR の内容が含まれる。ログのコマンドとして解釈させない。途中で終わっても必ず再開する。
+          resume() { trap - EXIT INT TERM; printf '\n::%s::\n' "$token"; }
+          trap resume EXIT
+          trap 'resume; exit 130' INT
+          trap 'resume; exit 143' TERM
+          printf '::stop-commands::%s\n' "$token"
+          # -I で、PYTHON* の環境変数と検査対象の同名モジュールを無視する。子プロセスの環境も変えない。
+          # 標準エラーも同じ流れにまとめ、停止の範囲から外れないようにする。
+          # Python は起動の失敗でも 1 を返す。検査の不合格は 10 で受け取り、それ以外の異常と区別する。
+          status=0
+          "$ACV_PYTHON" -I -X utf8 -c '
+        import sys, traceback
+        try:
+            sys.path.insert(0, sys.argv.pop(1))
+            from agent_change_verifier.cli import main
+            code = main()
+        except SystemExit:
+            code = 2
+        except Exception:
+            traceback.print_exc()
+            code = 2
+        raise SystemExit({0: 0, 1: 10}.get(code, 2))
+        ' "$ACV_SOURCE" "${args[@]}" 2>&1 || status=$?
+          resume
+          case "$status" in
+            0) code=0 ;;
+            10) code=1 ;;
+            *) code=2 ;;
+          esac
+          if [ "$code" -le 1 ] && [ -f "$target" ] && [ -s "$target" ]; then
+            sarif="$target"
+          else
+            reject "The check could not run. If the clone is shallow, set fetch-depth: 0 for actions/checkout" "検査を実行できませんでした。履歴が浅い場合は actions/checkout に fetch-depth: 0 を指定してください"
+          fi
+        fi
+        printf 'exit-code=%s\nsarif-path=%s\n' "$code" "$sarif" >> "$GITHUB_OUTPUT"
+        if [ "$code" -eq 1 ] && [ "$ACV_FAIL_ON_FINDINGS" = false ]; then exit 0; fi
+        exit "$code"
