@@ -8,4 +8,5 @@ mkdir -p "$TMPDIR"
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy --strict src
+uv run mypy --strict --platform win32 src
 uv run pytest

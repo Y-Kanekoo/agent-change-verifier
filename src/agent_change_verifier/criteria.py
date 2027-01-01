@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -102,6 +103,25 @@ def load(path: Path) -> list[Criterion]:
     return conditions
 
 
+def stop_tree(process: subprocess.Popen[bytes]) -> None:
+    """起動したプロセスを、その子プロセスごと止める。"""
+    if sys.platform == "win32":
+        try:
+            # 標準出力は検査結果だけにするため、taskkill の出力は捨てる。
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError:
+            pass
+        # taskkill が使えない場合の代わり。すでに終了していれば何もしない。
+        process.kill()
+    else:
+        os.killpg(process.pid, signal.SIGKILL)
+
+
 def run_command(condition: Criterion, comparison: Comparison) -> tuple[bool, str]:
     # コピー先もリポジトリ内に限定し、終了時に削除する。
     with tempfile.TemporaryDirectory(prefix=".acv-command-", dir=comparison.root) as directory:
@@ -121,7 +141,7 @@ def run_command(condition: Criterion, comparison: Comparison) -> tuple[bool, str
                 try:
                     output, _ = process.communicate(timeout=condition.timeout)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    stop_tree(process)
                     process.communicate()
                     return False, f"タイムアウト（{condition.timeout:g} 秒）"
                 detail = output.decode("utf-8", errors="replace")[-4000:].strip()

@@ -12,19 +12,21 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import write
 
-from agent_change_verifier import repository
+from agent_change_verifier import criteria, repository
 from agent_change_verifier.cli import main
-from agent_change_verifier.criteria import load
+from agent_change_verifier.criteria import Criterion, evaluate, load, stop_tree
 from agent_change_verifier.repository import (
     BAD_GIT,
     BAD_OBJECT,
     BAD_WORKTREE,
     UNSAFE_PATH,
     Change,
+    Comparison,
     VerificationError,
     compare,
     read_blobs,
@@ -457,3 +459,44 @@ def test_unsupported_files_are_not_diffed(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr("agent_change_verifier.rules.added_lines", fail)
     assert inspect([Change("package-lock.json", "a\n", "b\n", False)]) == []
+
+
+def test_posix_timeout_kills_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(criteria.sys, "platform", "linux")
+    monkeypatch.setattr(criteria.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(criteria.os, "killpg", lambda *args: killed.append(args), raising=False)
+    stop_tree(SimpleNamespace(pid=123))
+    assert killed == [(123, 9)]
+
+
+@pytest.mark.parametrize("failure", [None, FileNotFoundError()])
+def test_windows_timeout_kills_process_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd, failure: OSError | None
+) -> None:
+    """taskkill が使えなくても時間切れとして扱い、標準出力へ何も書かない。"""
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    killed: list[int] = []
+    kill = subprocess.Popen.kill
+
+    def fake_run(args: list[str], **options: object) -> None:
+        calls.append((args, options))
+        if failure:
+            raise failure
+
+    def spy_kill(process: subprocess.Popen[bytes]) -> None:
+        killed.append(process.pid)
+        kill(process)
+
+    monkeypatch.setattr(criteria.sys, "platform", "win32")
+    monkeypatch.setattr(criteria.subprocess, "run", fake_run)
+    monkeypatch.setattr(criteria.subprocess.Popen, "kill", spy_kill)
+    command = (sys.executable, "-c", "import time; time.sleep(10)")
+    condition = Criterion("c", "d", "command", "error", command=command, timeout=0.05)
+    result = evaluate([condition], Comparison(tmp_path, {}, []), True)[0]
+    assert result.status == "failed"
+    assert "0.05" in result.evidence
+    assert len(killed) == 1
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "check": False}
+    assert calls == [(["taskkill", "/F", "/T", "/PID", str(killed[0])], quiet)]
+    assert capfd.readouterr() == ("", "")
