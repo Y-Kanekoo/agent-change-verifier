@@ -3,9 +3,16 @@
 自己検査（acv check）が文字列に反応しないよう、無効化の書き方は組み立てて作る。
 """
 
+import importlib.util
+import json
 import re
+import subprocess
+import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -488,3 +495,168 @@ def test_threshold_patterns_finish_in_linear_time(line: str) -> None:
 def test_inspection_of_long_input_finishes(path: str, unit: str) -> None:
     change = Change(path, unit, unit + unit, False)
     assert fastest(lambda: inspect([change])) < LIMIT_SECONDS
+
+
+# 計測用のスクリプト
+
+
+CASE = {"repo": "owner/name", "pr": 1, "base": "a" * 40, "head": "b" * 40}
+REPORT = {"comparison": {"base": "c" * 40}, "changed_files": ["a.py"], "findings": [{}, {}]}
+
+
+@pytest.fixture
+def script() -> ModuleType:
+    path = Path(__file__).parents[1] / "scripts" / "measure_precision.py"
+    spec = importlib.util.spec_from_file_location("measure_precision", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_script(
+    script: ModuleType, tmp_path: Path, corpus: object, *options: str
+) -> tuple[int, list[dict[str, Any]]]:
+    (tmp_path / "corpus.json").write_text(json.dumps(corpus), encoding="utf-8")
+    (tmp_path / "repos" / "owner__name").mkdir(parents=True, exist_ok=True)
+    output = tmp_path / "result.json"
+    paths = [str(tmp_path / "corpus.json"), str(tmp_path / "repos"), str(output)]
+    code = script.main([*paths, *options])
+    return code, json.loads(output.read_text(encoding="utf-8"))
+
+
+def fake_run(
+    monkeypatch: pytest.MonkeyPatch, code: int, stdout: bytes, stderr: bytes = b""
+) -> list[list[str]]:
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, code, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return commands
+
+
+def test_script_records_the_report(
+    script: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    commands = fake_run(monkeypatch, 1, json.dumps(REPORT).encode())
+    code, rows = run_script(script, tmp_path, [CASE, {**CASE, "base": "--help"}])
+    assert code == 0
+    assert [(row["exit"], row["changed"], len(row["findings"])) for row in rows] == [(1, 1, 2)] * 2
+    assert "2 件 / 終了コード {0: 0, 1: 2, 2: 0} / 検出 4 件" in capsys.readouterr().out
+    # オプションに見える値も、値としてだけ渡す。対象のコードを実行する指定は渡さない。
+    prefix = ["-I", "-X", "utf8", "-m", "agent_change_verifier", "check", "--merge-base"]
+    assert sorted(command[1:] for command in commands) == [
+        [*prefix, base, f"--head={'b' * 40}", "--format", "json"]
+        for base in ("--base=--help", f"--base={'a' * 40}")
+    ]
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "..",
+        ".",
+        "../name",
+        "owner/..",
+        "./name",
+        "owner",
+        "",
+        "/etc",
+        "a/b/c",
+        "..\\evil",
+        "owner\\name",
+        "C:\\Windows",
+        "C:/Windows",
+        "owner/name\n",
+        "owner/link",
+    ],
+)
+def test_script_rejects_repositories_outside_the_root(
+    script: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: str
+) -> None:
+    commands = fake_run(monkeypatch, 0, json.dumps(REPORT).encode())
+    (tmp_path / "repos").mkdir()
+    (tmp_path / "repos" / "owner__link").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(SystemExit) as error:
+        run_script(script, tmp_path, [CASE, {**CASE, "repo": repo}])
+    assert error.value.code == 2
+    assert commands == []
+
+
+@pytest.mark.parametrize("corpus", [{}, None, [1], [{"repo": "owner/name"}], [{**CASE, "base": 1}]])
+def test_script_rejects_a_malformed_corpus(
+    script: ModuleType, tmp_path: Path, corpus: object
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        run_script(script, tmp_path, corpus)
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("jobs", ["0", "-1", "x"])
+def test_script_rejects_invalid_jobs(script: ModuleType, tmp_path: Path, jobs: str) -> None:
+    with pytest.raises(SystemExit) as error:
+        run_script(script, tmp_path, [CASE], f"--jobs={jobs}")
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("output", ["missing/result.json", "corpus.json/result.json", "repos"])
+def test_script_checks_the_output_before_measuring(
+    script: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    commands = fake_run(monkeypatch, 0, json.dumps(REPORT).encode())
+    (tmp_path / "corpus.json").write_text(json.dumps([CASE]), encoding="utf-8")
+    (tmp_path / "repos").mkdir()
+    paths = [str(tmp_path / name) for name in ("corpus.json", "repos", output)]
+    with pytest.raises(SystemExit) as error:
+        script.main(paths)
+    assert error.value.code == 2
+    assert commands == []
+
+
+def test_script_continues_when_a_repository_is_missing(
+    script: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, rows = run_script(script, tmp_path, [{**CASE, "repo": "owner/missing"}] * 2)
+    assert code == 1
+    assert [row["exit"] for row in rows] == [None, None]
+    assert all("起動できません" in row["error"] for row in rows)
+    output = capsys.readouterr()
+    assert "終了コード {0: 0, 1: 0, 2: 0, None: 2}" in output.out
+    assert "owner/missing" in output.err
+
+
+@pytest.mark.parametrize(
+    "stdout", [b"null", b"[]", b"1", b"", b"{", b'{"comparison": [1]}', b'{"findings": null}']
+)
+def test_script_records_unreadable_reports(
+    script: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: bytes
+) -> None:
+    fake_run(monkeypatch, 0, stdout)
+    code, rows = run_script(script, tmp_path, [CASE])
+    assert (code, rows[0]["findings"]) == (1, [])
+    assert "JSON ではありません" in rows[0]["error"]
+
+
+def test_script_counts_unexpected_exit_codes(
+    script: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_run(monkeypatch, 127, b"", "見つかりません".encode())
+    code, rows = run_script(script, tmp_path, [CASE])
+    assert (code, rows[0]["exit"], rows[0]["error"]) == (1, 127, "見つかりません")
+    assert "終了コード {0: 0, 1: 0, 2: 0, 127: 1}" in capsys.readouterr().out
+
+
+def test_script_runs_the_real_command(script: ModuleType, tmp_path: Path) -> None:
+    # Git リポジトリではないため、acv は終了コード 2 を返す。起動の指定が正しいことを確かめる。
+    code, rows = run_script(script, tmp_path, [CASE], f"--python={sys.executable}")
+    assert (code, rows[0]["exit"]) == (1, 2)
+    assert rows[0]["error"]
