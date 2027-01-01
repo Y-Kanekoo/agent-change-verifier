@@ -4,6 +4,7 @@
 
 - **判定が変わる点**: JS/TS のテストの件数で、`/x/.test(s)` や `shell.test()` のような、テストではない `.test()` を数えないようにした。受け手を付けた形は `Deno.test(`、`QUnit.test(`、`t.test(` だけを数える。ほかの受け手（`check.it(` など）は数えない。
 - **判定が変わる点**: `COVERAGE_LOWERED` で、文書（`.md`、`.markdown`、`.rst`、`.txt`、`.adoc`）、名前で決まるテストファイル（`test_*.py`、`*.test.ts` など）、NUL を含むファイル、コメントの中の数値を調べないようにした。設定の例やテスト用の値の書き換えを、閾値の引き下げと報告しない。
+- 固定した PR の一覧で検出と所要時間を計測する `scripts/measure_precision.py` を追加。
 - `--lang en|ja`（CLI の既定は `ja`）、`acv --version`、`python -m agent_change_verifier` を追加。全ルール・全受け入れ条件・全エラー・ヘルプを日英両対応にした（`inspect`・`evaluate`・`to_sarif`・`VerificationError.localized` で未対応言語を `ValueError` で拒否）。
 - SARIF 2.1.0 出力（`--format sarif` および1回実行でログと SARIF を同時に出す `--sarif-file`）を追加。OASIS SARIF 2.1.0 公式スキーマ（errata01）で検証し、`originalUriBaseIds["%SRCROOT%"]`、変更前ルールの行マッピング、条件ファイルの `id` 行検出とリポジトリ外条件の振り分け、`--sarif-file` の事前検査（非通常ファイル・書き込み不可の親ディレクトリをコマンド実行前に拒否）に対応。
 - 出力境界の保護を追加: UTF-8 以外の標準出力（`cp1252`・`cp932`・`ascii` 等）での安全な出力、閉じた標準出力（`>&-`）での終了コード維持、孤立サロゲートと制御文字の無害化、`GITHUB_ACTIONS=true` 時のログコマンド（`##[`・行頭の `::`）の無害化。
