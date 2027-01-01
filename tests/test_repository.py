@@ -100,6 +100,13 @@ def rules(changes: list[Change]) -> set[str]:
         "a\x00b",
         "\\\\host\\share\\x",
         "//host/share/x",
+        ".",
+        "./",
+        "./a.py",
+        "a/.",
+        "a/./b",
+        "a/",
+        "a//b",
     ],
 )
 def test_unsafe_paths(name: str) -> None:
@@ -121,6 +128,7 @@ def test_safe_paths(name: str) -> None:
         (b".GIT", ".GIT"),
         (b"a\\b.py", "a\\b.py"),
         (b"D:\xff\n", "D:\\xff\\n"),
+        (b".", "."),
     ],
 )
 def test_unsafe_name_in_commit_stops_the_check(repo: Path, capsys, name: bytes, shown: str) -> None:
@@ -131,10 +139,10 @@ def test_unsafe_name_in_commit_stops_the_check(repo: Path, capsys, name: bytes, 
             compare(repo, base, head)
         assert str(error.value) == f"{UNSAFE_PATH}: {shown}"
         assert main(["check", "--base", base, "--head", head]) == 2
-        assert shown in capsys.readouterr().err
+        assert f"{UNSAFE_PATH}: {shown}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("name", ["a\\\\b", "D:x", "C:/x", ".GIT/config"])
+@pytest.mark.parametrize("name", ["a\\\\b", "D:x", "C:/x", ".GIT/config", "./a.py", "a/"])
 def test_unsafe_path_in_criteria_is_an_error(tmp_path: Path, name: str) -> None:
     path = tmp_path / "criteria.toml"
     path.write_text(
@@ -198,6 +206,8 @@ def test_non_blob_object_is_an_error(repo: Path) -> None:
         ("{oid} blob 3\nabcd", 0, BAD_OBJECT),
         ("{oid} blob 3\nabc\nextra", 0, BAD_GIT),
         ("{oid} blob 3\nabc\n", 1, BAD_GIT),
+        ("{oid} blob x\nabc\n", 0, BAD_OBJECT),
+        ("{oid} blob -1\nabc\n", 0, BAD_OBJECT),
     ],
 )
 def test_broken_batch_output_is_an_error(
@@ -475,6 +485,34 @@ def test_old_git_without_check_rules_still_compares(
     monkeypatch.setattr(repository, "run_git", old_git)
     assert [change.path for change in compare(repo, base, None).changes] == ["out/test_b.py"]
     assert calls == [("sparse-checkout", "check-rules", "-z")]
+
+
+def test_repository_path_that_is_not_utf8(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """APFS には UTF-8 でない名前を置けないため、Git が返すパスだけを置き換える。"""
+    run_git, mkstemp, top = repository.run_git, repository.tempfile.mkstemp, b"/acv-none-\xff"
+    used: list[Path] = []
+
+    def fake_git(
+        root: Path, *args: str, **options: dict[str, str] | bytes | None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[0] == "rev-parse":
+            path = top + (b"\n" if "--show-toplevel" in args else b"/.git\n")
+            return subprocess.CompletedProcess(args, 0, path, b"")
+        return run_git(repo, *args, **options)
+
+    def fake_mkstemp(prefix: str, dir: Path) -> tuple[int, str]:
+        used.append(dir)
+        return mkstemp(prefix=prefix, dir=repo / ".git")
+
+    write(repo, "a.py", "x\n")
+    commit = commit_worktree(repo)
+    monkeypatch.setattr(repository, "run_git", fake_git)
+    monkeypatch.setattr(repository, "resolve", lambda root, ref: commit)
+    monkeypatch.setattr(repository.tempfile, "mkstemp", fake_mkstemp)
+    result = compare(repo, "HEAD", None)
+    assert result.changes == []
+    assert result.root == Path(os.fsdecode(top))
+    assert used == [result.root / ".git"]
 
 
 @pytest.mark.parametrize("kind", ["autocrlf", "filter"])

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
 
 class VerificationError(Exception):
@@ -126,13 +126,10 @@ def is_git_dir(part: str) -> bool:
 
 def safe_path(name: str) -> bool:
     """実行中の OS によらず、リポジトリの外や .git を指しうる名前を拒否する。"""
-    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+    if "\x00" in name or "\\" in name or PureWindowsPath(name).drive:
         return False
-    windows = PureWindowsPath(name)
-    if windows.drive or windows.root:
-        return False
-    parts = PurePosixPath(name).parts
-    return ".." not in parts and not any(is_git_dir(part) for part in parts)
+    # pathlib は空の要素と「.」を取り除くため、自分で分ける。先頭と末尾の / は空の要素になる。
+    return not any(part in {"", ".", ".."} or is_git_dir(part) for part in name.split("/"))
 
 
 def snapshot(root: Path, ref: str) -> dict[str, str]:
@@ -177,7 +174,11 @@ def read_blobs(root: Path, oids: set[str]) -> dict[str, bytes]:
                 for oid in sorted(oids):
                     # 正常なら「ID blob サイズ」。読めない場合は「ID missing」など。
                     header = process.stdout.readline().split()
-                    if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"]:
+                    if (
+                        len(header) != 3
+                        or header[:2] != [oid.encode("ascii"), b"blob"]
+                        or not header[2].isdigit()
+                    ):
                         raise VerificationError(f"{BAD_OBJECT}: {oid}")
                     size = int(header[2])
                     data = process.stdout.read(size)
@@ -253,14 +254,13 @@ def write_worktree(root: Path) -> str:
 
     一時インデックスへ登録するため、本来のインデックスと作業ツリーは変更しない。
     """
-    git_dir = Path(git(root, "rev-parse", "--absolute-git-dir").decode().strip())
+    git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir")).strip())
     handle, name = tempfile.mkstemp(prefix="acv-index-", dir=git_dir)
     os.close(handle)
     temporary = Path(name)
     try:
-        index = Path(
-            git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
-        )
+        path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "index")
+        index = Path(os.fsdecode(path).strip())
         if index.is_file():
             # Git は、インデックスの更新時刻以後に変わったファイルだけ内容を比べ直す。
             # コピーの時刻が新しいと、登録と同じ秒に同じ長さで書き換えた変更を見逃す。
@@ -335,7 +335,7 @@ class Comparison:
 
 
 def compare(cwd: Path, base: str, head: str | None, *, use_merge_base: bool = False) -> Comparison:
-    root = Path(git(cwd, "rev-parse", "--show-toplevel").decode().strip())
+    root = Path(os.fsdecode(git(cwd, "rev-parse", "--show-toplevel")).strip())
     base_commit = resolve(root, base)
     head_commit = resolve(root, head) if head is not None else None
     base_diverged = False
