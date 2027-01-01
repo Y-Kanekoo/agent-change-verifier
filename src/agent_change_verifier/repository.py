@@ -26,9 +26,12 @@ def run_git(
     root: Path, *args: str, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """Git を実行し、失敗しても例外にせず結果を返す。"""
-    return subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, check=False, env=env
-    )
+    command = ["git", "-C", str(root), *args]
+    try:
+        return subprocess.run(command, capture_output=True, check=False, env=env)
+    except ValueError:
+        # NUL や、元のバイトに戻せないサロゲートは引数にできない。Git の失敗と同じく扱う。
+        return subprocess.CompletedProcess(command, 128, b"", b"")
 
 
 def git(root: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
@@ -46,18 +49,24 @@ def is_shallow(root: Path) -> bool:
 
 def printable(ref: str) -> str:
     """制御文字と UTF-8 にできない文字をエスケープし、エラーの出力自体が失敗しないようにする。"""
-    return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
-        for char in ref
-    )
+
+    def escape(char: str) -> str:
+        if "\udc80" <= char <= "\udcff":
+            # surrogateescape で読み込んだバイトは、元の値で示す。
+            return f"\\x{ord(char) - 0xDC00:02x}"
+        return char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+
+    return "".join(map(escape, ref))
 
 
 def resolve(root: Path, ref: str) -> str:
     result = run_git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-    if result.returncode:
+    commit = result.stdout.decode().strip()
+    # 「^HEAD」のような否定の指定は成功し、「^SHA」が返る。
+    if result.returncode or commit.startswith("^"):
         hint = SHALLOW_HINT if is_shallow(root) else ""
         raise VerificationError(f"参照 {printable(ref)} を解決できません。{hint}")
-    return result.stdout.decode().strip()
+    return commit
 
 
 def has_hidden_history(root: Path, base: str, head: str, found: str) -> bool:

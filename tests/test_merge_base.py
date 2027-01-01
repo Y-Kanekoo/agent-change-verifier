@@ -82,10 +82,20 @@ def test_not_a_repository(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("ref", "shown"),
-    [("missing", "missing"), ("機能/なし", "機能/なし"), ("\udcff", "\\udcff"), ("a\nb", "a\\nb")],
+    [
+        ("missing", "missing"),
+        ("機能/なし", "機能/なし"),
+        ("a\nb", "a\\nb"),
+        # UTF-8 でないバイトは元の値で示す。元のバイトに戻せないサロゲートと NUL は Git に渡せない。
+        ("\udc80\udcff", "\\x80\\xff"),
+        ("\ud800", "\\ud800"),
+        ("a\x00b", "a\\x00b"),
+        # 否定の指定は rev-parse では成功するが、コミットではない。
+        ("^HEAD", "^HEAD"),
+    ],
 )
 def test_unresolved_ref_is_named_safely(stale: Path, capsys, ref: str, shown: str) -> None:
-    """UTF-8 でない参照名でも、エラーの出力に失敗して終了コード 1 にならない。"""
+    """解決できない参照は、どんな文字を含んでも名前を示して終了コード 2 にする。"""
     for args in (["--base", ref], ["--base", "main", "--head", ref]):
         code, payload = check_json(capsys, "check", *args)
         assert code == 2
@@ -102,6 +112,19 @@ def test_option_like_values_are_not_passed_as_options(stale: Path) -> None:
     expected = snapshot(stale, "main")
     assert set(expected) == {"LICENSE", "README.md", "tests/test_1.py", "tests/test_2.py"}
     assert snapshot(stale, "-d") == expected
+
+
+def test_refs_git_cannot_receive_are_an_error(stale: Path) -> None:
+    """NUL などで Git を起動できない場合も、想定外の例外にしない。"""
+    for ref in ("a\x00b", "\ud800"):
+        for call in (
+            lambda ref=ref: snapshot(stale, ref),
+            lambda ref=ref: merge_base(stale, ref, "HEAD"),
+            lambda ref=ref: renames(stale, ref, "HEAD"),
+        ):
+            with pytest.raises(VerificationError) as error:
+                call()
+            assert error.value.args[0] == BAD_GIT
 
 
 def test_file_named_like_object_is_not_a_path(stale: Path, capsys) -> None:
