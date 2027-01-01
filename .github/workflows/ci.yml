@@ -103,6 +103,9 @@ jobs:
           enable-cache: true
       - name: setup
         run: uv sync --locked --dev
+      - name: Windows で Git Bash を PATH の先頭へ配置（WSL bash.exe 回避）
+        if: runner.os == 'Windows'
+        run: cygpath -w "$(dirname "$(command -v bash)")" >> "$GITHUB_PATH"
       - name: unit
         env:
           PYTHONUTF8: "1"

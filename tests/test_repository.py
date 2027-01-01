@@ -222,7 +222,7 @@ def test_broken_batch_output_is_an_error(
 ) -> None:
     """途中で切れた出力、余分な出力、失敗の終了コードを、内容として受け取らない。"""
     oid = "a" * 40
-    script = "import sys; sys.stdout.write(sys.argv[1]); sys.exit(int(sys.argv[2]))"
+    script = "import sys; sys.stdout.buffer.write(sys.argv[1].encode()); sys.exit(int(sys.argv[2]))"
     fake = [sys.executable, "-c", script, output.format(oid=oid), str(code)]
     popen = subprocess.Popen
     monkeypatch.setattr(subprocess, "Popen", lambda _, **options: popen(fake, **options))
@@ -328,7 +328,8 @@ def test_symlink_is_handled_alike_in_both_modes(repo: Path) -> None:
 def test_read_disk_never_follows_links(tmp_path: Path) -> None:
     """登録した後にリンクへ置き換えられても、リンク先（リポジトリの外など）を読まない。"""
     write(tmp_path, "outside.txt", "外\n")
-    write(tmp_path, "root/a.py", "x\n")
+    (tmp_path / "root").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "root/a.py").write_bytes(b"x\n")
     (tmp_path / "root/link.py").symlink_to("../outside.txt")
     names = ["a.py", "link.py", "missing.py"]
     assert read_disk(tmp_path / "root", names) == {"a.py": b"x\n"}
@@ -410,9 +411,13 @@ def test_skip_worktree_does_not_hide_deletion(repo: Path, capsys) -> None:
         assert "TEST_FILE_DELETED" in capsys.readouterr().out
 
 
+# Windows の NTFS はディスク上のファイル名に改行を使えないため、空白＋日本語で代替する。
+SPARSE_SPECIAL = "in/改 行.py" if sys.platform == "win32" else "in/改 行\n.py"
+
+
 def sparse_repo(root: Path, *options: str) -> str:
     """in だけをディスクに置く sparse-checkout にし、全ファイルを含むコミットを返す。"""
-    for name in ("in/test_a.py", "in/改 行\n.py", "out/test_b.py", "out/test_c.py"):
+    for name in ("in/test_a.py", SPARSE_SPECIAL, "out/test_b.py", "out/test_c.py"):
         write(root, name, TEST.decode())
     base = commit_worktree(root)
     plumb(root, "update-ref", "HEAD", base)
@@ -448,7 +453,7 @@ def test_deletion_inside_sparse_checkout_is_detected(repo: Path, options: tuple[
     """範囲内のテストは目印を付けて消しても検出し、範囲外のファイルは削除と扱わない。"""
     base = sparse_repo(repo, *options)
     config = (repo / ".git/config").read_bytes()
-    names = ["in/test_a.py", "in/改 行\n.py"]
+    names = ["in/test_a.py", SPARSE_SPECIAL]
     for name in names:
         plumb(repo, "update-index", "--skip-worktree", name)
         (repo / name).unlink()
@@ -496,7 +501,9 @@ def test_old_git_without_check_rules_still_compares(
 
 def test_repository_path_that_is_not_utf8(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """APFS には UTF-8 でない名前を置けないため、Git が返すパスだけを置き換える。"""
-    run_git, mkstemp, top = repository.run_git, repository.tempfile.mkstemp, b"/acv-none-\xff"
+    # Windows の os.fsdecode は厳格な UTF-8 を使うため、非 ASCII の UTF-8 パスで同じ経路を検証する。
+    top = "C:/acv-日本語".encode() if sys.platform == "win32" else b"/acv-none-\xff"
+    run_git, mkstemp = repository.run_git, repository.tempfile.mkstemp
     used: list[Path] = []
 
     def fake_git(

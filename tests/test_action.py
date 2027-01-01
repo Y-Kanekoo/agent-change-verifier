@@ -761,6 +761,7 @@ def test_action_distinguishes_python_startup_failure_from_findings(
     fake_py.write_text(
         f'#!/bin/bash\ncase "$*" in *traceback*) exit 1;; esac\nexec {json.dumps(sys.executable)} "$@"\n',
         encoding="utf-8",
+        newline="\n",
     )
     fake_py.chmod(0o755)
     code, outs, _, _, _ = run_action(
@@ -785,11 +786,11 @@ def test_action_python_launch_failure_maps_to_exit_2_and_writes_output(
     stale_sarif.write_text('{"version": "2.1.0", "runs": []}', encoding="utf-8")
 
     always_exit_1 = tmp_path / "exit1_python"
-    always_exit_1.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    always_exit_1.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8", newline="\n")
     always_exit_1.chmod(0o755)
 
     empty_python = tmp_path / "empty_python"
-    empty_python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    empty_python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8", newline="\n")
     empty_python.chmod(0o755)
 
     second_call_fails = tmp_path / "second_fail_python"
@@ -800,6 +801,7 @@ def test_action_python_launch_failure_maps_to_exit_2_and_writes_output(
         f": > {json.dumps(str(marker))}\n"
         f'exec {json.dumps(sys.executable)} "$@"\n',
         encoding="utf-8",
+        newline="\n",
     )
     second_call_fails.chmod(0o755)
 
@@ -948,27 +950,44 @@ def test_action_resumes_stop_commands_on_int_and_term(
         "RUNNER_TEMP": str(tmp_path),
         **env,
     }
-    proc = subprocess.Popen(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
-        cwd=root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=full_env,
-        start_new_session=True,
-    )
-    try:
-        deadline = time.monotonic() + 10
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert ready.exists()
-        os.killpg(proc.pid, sig)
-        stdout, stderr = proc.communicate(timeout=5)
-    finally:
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-    assert proc.returncode == expected_code, stderr
+    if sys.platform == "win32":
+        # Windows には os.killpg がないため、Git Bash 内で自身へ INT/TERM を送って trap を検証する。
+        script: str = step["run"]
+        assert script.count("status=0\n") == 1
+        sig_name = sig.name.removeprefix("SIG")
+        signaled_script = script.replace("status=0\n", f"kill -s {sig_name} $$\nstatus=0\n", 1)
+        completed = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", signaled_script],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=full_env,
+        )
+        returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+    else:
+        proc = subprocess.Popen(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=full_env,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert ready.exists()
+            os.killpg(proc.pid, sig)
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+        returncode = proc.returncode
+    assert returncode == expected_code, stderr
     match = re.search(r"^::stop-commands::([0-9a-f]{32})$", stdout, re.MULTILINE)
     assert match is not None, stdout
     token = match.group(1)

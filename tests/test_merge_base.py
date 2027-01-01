@@ -6,6 +6,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -130,8 +131,10 @@ def test_refs_git_cannot_receive_are_an_error(stale: Path) -> None:
 def test_file_named_like_object_is_not_a_path(stale: Path, capsys) -> None:
     """「SHA:パス」と同じ名前のファイルがあっても、コミットの内容を読み取る。"""
     base, head = run(stale, "merge-base", "main", "HEAD"), run(stale, "rev-parse", "HEAD")
-    for commit_id in (base, head):
-        write(stale, f"{commit_id}:tests/test_1.py", "")
+    # Windows の NTFS はファイル名に「:」を置けないため、ディスクへの作成は POSIX のみで行う。
+    if sys.platform != "win32":
+        for commit_id in (base, head):
+            write(stale, f"{commit_id}:tests/test_1.py", "")
     code, payload = check_json(capsys, *CHECK, "--merge-base")
     assert code == 0
     assert payload["changed_files"] == ["README.md"]
