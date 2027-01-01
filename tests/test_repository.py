@@ -19,7 +19,14 @@ from conftest import write
 
 from agent_change_verifier import criteria, repository
 from agent_change_verifier.cli import main
-from agent_change_verifier.criteria import Criterion, evaluate, load, stop_tree
+from agent_change_verifier.criteria import (
+    RESERVED_NAME,
+    Criterion,
+    evaluate,
+    is_device_name,
+    load,
+    stop_tree,
+)
 from agent_change_verifier.repository import (
     BAD_GIT,
     BAD_OBJECT,
@@ -581,6 +588,91 @@ def test_posix_timeout_kills_process_group(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(criteria.os, "killpg", lambda *args: killed.append(args), raising=False)
     stop_tree(SimpleNamespace(pid=123))
     assert killed == [(123, 9)]
+
+
+@pytest.mark.parametrize(
+    ("platform", "error"),
+    [("linux", ProcessLookupError), ("darwin", PermissionError), ("win32", PermissionError)],
+)
+def test_exit_right_after_timeout_is_still_a_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, error: type[OSError]
+) -> None:
+    """時間切れから停止までの間に終了したコマンドを、起動の失敗と報告しない。"""
+    attempts: list[object] = []
+
+    def gone(*args: object) -> None:
+        attempts.append(args)
+        raise error()
+
+    monkeypatch.setattr(criteria.sys, "platform", platform)
+    monkeypatch.setattr(criteria.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(criteria.os, "killpg", gone, raising=False)
+    monkeypatch.setattr(criteria.subprocess, "run", lambda *args, **options: None)
+    monkeypatch.setattr(criteria.subprocess.Popen, "kill", gone)
+    command = (sys.executable, "-c", "import time; time.sleep(0.5)")
+    condition = Criterion("c", "d", "command", "error", command=command, timeout=0.05)
+    result = evaluate([condition], Comparison(tmp_path, {}, []), True)[0]
+    assert result.status == "failed"
+    assert "0.05" in result.evidence
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("reaped", [False, True])
+def test_stopping_a_finished_process_is_harmless(reaped: bool) -> None:
+    """終了済みのグループへの killpg は、OS と回収の前後で結果が変わる。"""
+    with subprocess.Popen(
+        [sys.executable, "-c", ""], stdout=subprocess.PIPE, start_new_session=True
+    ) as process:
+        assert process.stdout is not None
+        process.stdout.read()
+        if reaped:
+            process.wait()
+        else:
+            # 終了していて、まだ回収していない状態にする。
+            time.sleep(0.2)
+        stop_tree(process)
+
+
+# --- Windows の予約名 ---
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["NUL", "con", "CON.txt", "aux.py", "a/PRN/b.py", "a/nul.tar.gz", "COM1", "lpt9.log"]
+    + ["NUL ", "NUL.", "NUL .txt", "NUL:x", "COM¹", "CONIN$"],
+)
+def test_device_name_is_not_written_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """装置へ書き込む前に止め、先に並ぶ安全なファイルも書き出さない。"""
+    monkeypatch.setattr(criteria.sys, "platform", "win32")
+    condition = Criterion("c", "d", "command", "error", command=(sys.executable, "-c", ""))
+    comparison = Comparison(tmp_path, {"a.py": b"", name: b""}, [])
+    monkeypatch.setattr(Path, "write_bytes", lambda *args: pytest.fail("書き出した"))
+    with pytest.raises(VerificationError) as error:
+        evaluate([condition], comparison, True)
+    assert str(error.value) == f"{RESERVED_NAME}: {name}"
+
+
+@pytest.mark.parametrize(
+    "name", ["console.py", "auxiliary/a.py", "COM0", "COM10", "LPT", "null.txt", "a.nul", ".con"]
+)
+def test_similar_names_are_not_devices(name: str) -> None:
+    assert not is_device_name(name)
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_device_names_are_ordinary_files_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """Windows で動かしても装置を開かないよう、書き込みは記録だけにする。"""
+    written: list[str] = []
+    monkeypatch.setattr(criteria.sys, "platform", platform)
+    monkeypatch.setattr(Path, "write_bytes", lambda path, data: written.append(path.name))
+    condition = Criterion("c", "d", "command", "error", command=(sys.executable, "-c", ""))
+    result = evaluate([condition], Comparison(tmp_path, {"aux.py": b"", "NUL": b""}, []), True)[0]
+    assert result.status == "passed"
+    assert written == ["aux.py", "NUL"]
 
 
 @pytest.mark.parametrize("failure", [None, FileNotFoundError()])

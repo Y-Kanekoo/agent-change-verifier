@@ -13,8 +13,15 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from .models import CriterionResult, Severity, Status
-from .repository import Comparison, VerificationError, safe_path
+from .repository import Comparison, VerificationError, printable, safe_path
 from .rules import is_test
+
+RESERVED_NAME = "Windows の予約名を含むため、command 用のファイルを書き出せません"
+# Windows は、どのフォルダーでもこれらの名前を装置として開く。上付き数字の COM¹ なども同じ。
+DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+    + [f"{port}{number}" for port in ("COM", "LPT") for number in "123456789¹²³"]
+)
 
 
 @dataclass(frozen=True)
@@ -103,8 +110,14 @@ def load(path: Path) -> list[Criterion]:
     return conditions
 
 
+def is_device_name(name: str) -> bool:
+    """Windows で装置を指す名前を含むか。拡張子、ストリーム名、末尾の空白は無視される。"""
+    stems = (part.split(".", 1)[0].split(":", 1)[0].rstrip(" ") for part in name.split("/"))
+    return any(stem.upper() in DEVICE_NAMES for stem in stems)
+
+
 def stop_tree(process: subprocess.Popen[bytes]) -> None:
-    """起動したプロセスを、その子プロセスごと止める。"""
+    """起動したプロセスを、その子プロセスごと止める。すでに終了していれば何もしない。"""
     if sys.platform == "win32":
         try:
             # 標準出力は検査結果だけにするため、taskkill の出力は捨てる。
@@ -116,13 +129,25 @@ def stop_tree(process: subprocess.Popen[bytes]) -> None:
             )
         except OSError:
             pass
-        # taskkill が使えない場合の代わり。すでに終了していれば何もしない。
-        process.kill()
+        try:
+            # taskkill が使えない場合の代わり。
+            process.kill()
+        except OSError:
+            pass
     else:
-        os.killpg(process.pid, signal.SIGKILL)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            # 時間切れの直後に終了した。macOS では、回収前だと PermissionError になる。
+            pass
 
 
 def run_command(condition: Criterion, comparison: Comparison) -> tuple[bool, str]:
+    if sys.platform == "win32":
+        # 書き込むと装置への出力や停止になるため、1件も書き出さないうちに止める。
+        for name in comparison.files:
+            if is_device_name(name):
+                raise VerificationError(f"{RESERVED_NAME}: {printable(name)}")
     # コピー先もリポジトリ内に限定し、終了時に削除する。
     with tempfile.TemporaryDirectory(prefix=".acv-command-", dir=comparison.root) as directory:
         root = Path(directory)
@@ -131,25 +156,26 @@ def run_command(condition: Criterion, comparison: Comparison) -> tuple[bool, str
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
         try:
-            with subprocess.Popen(
+            process = subprocess.Popen(
                 condition.command,
                 cwd=root,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-            ) as process:
-                try:
-                    output, _ = process.communicate(timeout=condition.timeout)
-                except subprocess.TimeoutExpired:
-                    stop_tree(process)
-                    process.communicate()
-                    return False, f"タイムアウト（{condition.timeout:g} 秒）"
-                detail = output.decode("utf-8", errors="replace")[-4000:].strip()
-                return process.returncode == 0, f"終了コード {process.returncode}" + (
-                    f"\n{detail}" if detail else ""
-                )
+            )
         except OSError:
             return False, "コマンドを起動できません。実行ファイルを確認してください。"
+        with process:
+            try:
+                output, _ = process.communicate(timeout=condition.timeout)
+            except subprocess.TimeoutExpired:
+                stop_tree(process)
+                process.communicate()
+                return False, f"タイムアウト（{condition.timeout:g} 秒）"
+            detail = output.decode("utf-8", errors="replace")[-4000:].strip()
+            return process.returncode == 0, f"終了コード {process.returncode}" + (
+                f"\n{detail}" if detail else ""
+            )
 
 
 def evaluate(
