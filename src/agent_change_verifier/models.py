@@ -25,3 +25,4 @@ class CriterionResult:
     status: Status
     evidence: str
     severity: Severity = "error"
+    paths: tuple[str, ...] = ()

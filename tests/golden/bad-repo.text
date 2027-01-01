@@ -1,0 +1,31 @@
+判定: 不合格（変更 7 ファイル）
+移動: tests/test_move.py → tests/unit/test_move.py（移動前の内容と比べて検査）
+[error] COVERAGE_LOWERED coverage.toml:1 カバレッジ閾値が引き下げられました。
+  根拠: fail_under = 20
+[warning] SNAPSHOT_UPDATED state.snap:1 スナップショットの期待値が変更されました。
+  根拠: 差分を人間が確認してください。
+[error] TEST_DISABLED tests/test_new.py:2 テストの無効化・実行限定が追加されました。
+  根拠: @pytest.mark.skip(reason='保留')
+[error] EMPTY_ASSERTION tests/test_new.py:4 空のアサーションが追加されました。
+  根拠: assert True  # noqa
+[warning] SUPPRESSION_ADDED tests/test_new.py:4 lint・型検査の抑制が追加されました。
+  根拠: assert True  # noqa
+[error] TEST_FILE_DELETED tests/test_old.py:1 テストファイルが削除されました。
+  根拠: 削除前のファイル全体
+[error] TEST_COUNT_DECREASED tests/test_old.py:1 テストケース数が減少しました。
+  根拠: 1 → 0（削除前の行番号）
+[error] ASSERTION_DECREASED tests/test_old.py:2 アサーション数が減少しました。
+  根拠: 1 → 0（削除前の行番号）
+[条件:不合格] exists 案内が存在する
+  根拠: 対象: MISSING.md
+[条件:不合格] contains 完了と記載されている
+  根拠: 対象: README.md / 正規表現: 完了
+[条件:不合格] touch 文書を変更する
+  根拠: glob: docs/* / 一致: なし
+[条件:不合格] keep ライセンスを維持する
+  根拠: glob: LICENSE / 一致: LICENSE
+[条件:合格] tests テストを追加する
+  根拠: 対象変更: なし / テスト追加・変更: あり
+[条件:未実行] cmd コマンド条件
+  根拠: 未実行（--run-commands が必要です）
+注意: 未実行のコマンド条件があります。受け入れ条件すべての合格は未確認です。

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from .catalog import DEFAULT_LANG, ERRORS, UI, Lang, render, validate_lang
 from .models import CriterionResult, Severity, Status
 from .repository import Comparison, VerificationError, printable, safe_path
 from .rules import is_test
@@ -39,7 +40,7 @@ class Criterion:
 def required_string(data: dict[str, object], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise VerificationError(f"受け入れ条件の {key} は空でない文字列が必要です。")
+        raise VerificationError(ERRORS["criterion_required_string"], key=key)
     return value
 
 
@@ -48,24 +49,24 @@ def load(path: Path) -> list[Criterion]:
         with path.open("rb") as stream:
             data: dict[str, object] = tomllib.load(stream)
     except (OSError, tomllib.TOMLDecodeError) as error:
-        raise VerificationError("受け入れ条件の TOML を読み込めません。") from error
+        raise VerificationError(ERRORS["criterion_toml_unreadable"]) from error
     rows = data.get("criteria")
     if not isinstance(rows, list) or not rows:
-        raise VerificationError("[[criteria]] を1件以上指定してください。")
+        raise VerificationError(ERRORS["criterion_missing_entries"])
     conditions: list[Criterion] = []
     ids: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
-            raise VerificationError("受け入れ条件はテーブルで指定してください。")
+            raise VerificationError(ERRORS["criterion_not_table"])
         identifier = required_string(row, "id")
         description = required_string(row, "description")
         kind = required_string(row, "kind")
         if identifier in ids:
-            raise VerificationError(f"受け入れ条件の id が重複しています: {identifier}")
+            raise VerificationError(ERRORS["criterion_duplicate_id"], id=identifier)
         ids.add(identifier)
         severity = row.get("severity", "error")
         if severity not in ("error", "warning"):
-            raise VerificationError("severity は error または warning を指定してください。")
+            raise VerificationError(ERRORS["criterion_bad_severity"])
         level: Severity = "warning" if severity == "warning" else "error"
         target, pattern = "", ""
         command: tuple[str, ...] = ()
@@ -73,14 +74,14 @@ def load(path: Path) -> list[Criterion]:
         if kind in {"file_exists", "file_contains", "test_added_for"}:
             target = required_string(row, "path")
             if not safe_path(target):
-                raise VerificationError("path はリポジトリ内の相対パスで指定してください。")
+                raise VerificationError(ERRORS["criterion_unsafe_path"])
         if kind in {"diff_touches", "diff_not_touches", "file_contains"}:
             pattern = required_string(row, "pattern")
             if kind == "file_contains":
                 try:
                     re.compile(pattern)
                 except re.error as error:
-                    raise VerificationError("file_contains の正規表現が不正です。") from error
+                    raise VerificationError(ERRORS["criterion_bad_regex"]) from error
         if kind == "command":
             argv = row.get("command")
             if (
@@ -88,14 +89,14 @@ def load(path: Path) -> list[Criterion]:
                 or not argv
                 or not all(isinstance(v, str) and v for v in argv)
             ):
-                raise VerificationError("command は空でない文字列の配列で指定してください。")
+                raise VerificationError(ERRORS["criterion_bad_command"])
             command = tuple(str(value) for value in argv)
             seconds = row.get("timeout", 30)
             if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
-                raise VerificationError("timeout は正の有限秒数で指定してください。")
+                raise VerificationError(ERRORS["criterion_bad_timeout"])
             timeout = float(seconds)
             if not math.isfinite(timeout) or timeout <= 0:
-                raise VerificationError("timeout は正の有限秒数で指定してください。")
+                raise VerificationError(ERRORS["criterion_bad_timeout"])
         elif kind not in {
             "file_exists",
             "file_contains",
@@ -103,7 +104,7 @@ def load(path: Path) -> list[Criterion]:
             "diff_not_touches",
             "test_added_for",
         }:
-            raise VerificationError(f"未対応の検査種別です: {kind}")
+            raise VerificationError(ERRORS["criterion_unknown_kind"], kind=kind)
         conditions.append(
             Criterion(identifier, description, kind, level, target, pattern, command, timeout)
         )
@@ -142,12 +143,15 @@ def stop_tree(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def run_command(condition: Criterion, comparison: Comparison) -> tuple[bool, str]:
+def run_command(
+    condition: Criterion, comparison: Comparison, *, lang: Lang = DEFAULT_LANG
+) -> tuple[bool, str]:
+    resolved = validate_lang(lang)
     if sys.platform == "win32":
         # 書き込むと装置への出力や停止になるため、1件も書き出さないうちに止める。
         for name in comparison.files:
             if is_device_name(name):
-                raise VerificationError(f"{RESERVED_NAME}: {printable(name)}")
+                raise VerificationError(ERRORS["reserved_name"], path=printable(name))
     # コピー先もリポジトリ内に限定し、終了時に削除する。
     with tempfile.TemporaryDirectory(prefix=".acv-command-", dir=comparison.root) as directory:
         root = Path(directory)
@@ -164,23 +168,27 @@ def run_command(condition: Criterion, comparison: Comparison) -> tuple[bool, str
                 start_new_session=True,
             )
         except OSError:
-            return False, "コマンドを起動できません。実行ファイルを確認してください。"
+            return False, UI["command_start_failed"].get(resolved)
         with process:
             try:
                 output, _ = process.communicate(timeout=condition.timeout)
             except subprocess.TimeoutExpired:
                 stop_tree(process)
                 process.communicate()
-                return False, f"タイムアウト（{condition.timeout:g} 秒）"
+                return False, render(UI["command_timeout"], resolved, seconds=condition.timeout)
             detail = output.decode("utf-8", errors="replace")[-4000:].strip()
-            return process.returncode == 0, f"終了コード {process.returncode}" + (
-                f"\n{detail}" if detail else ""
-            )
+            summary = render(UI["command_exit_code"], resolved, code=process.returncode)
+            return process.returncode == 0, summary + (f"\n{detail}" if detail else "")
 
 
 def evaluate(
-    conditions: list[Criterion], comparison: Comparison, run: bool
+    conditions: list[Criterion],
+    comparison: Comparison,
+    run: bool,
+    *,
+    lang: Lang = DEFAULT_LANG,
 ) -> list[CriterionResult]:
+    resolved = validate_lang(lang)
     results: list[CriterionResult] = []
     paths = [change.path for change in comparison.changes]
     tests_changed = any(
@@ -190,11 +198,12 @@ def evaluate(
         status: Status = "passed"
         passed = True
         evidence = ""
+        matched_paths: tuple[str, ...] = ()
         if condition.kind == "command":
             if not run:
-                status, evidence = "not_run", "未実行（--run-commands が必要です）"
+                status, evidence = "not_run", UI["criterion_not_run"].get(resolved)
             else:
-                passed, evidence = run_command(condition, comparison)
+                passed, evidence = run_command(condition, comparison, lang=resolved)
         elif condition.kind in {"file_exists", "file_contains"}:
             content = comparison.files.get(condition.path)
             passed = content is not None
@@ -206,17 +215,36 @@ def evaluate(
                     )
                     is not None
                 )
-            evidence = f"対象: {condition.path}" + (
-                f" / 正規表現: {condition.pattern}" if condition.pattern else ""
+            matched_paths = (condition.path,)
+            evidence = (
+                render(
+                    UI["evidence_file_pattern"],
+                    resolved,
+                    path=condition.path,
+                    pattern=condition.pattern,
+                )
+                if condition.pattern
+                else render(UI["evidence_file_target"], resolved, path=condition.path)
             )
         elif condition.kind in {"diff_touches", "diff_not_touches"}:
             matches = [path for path in paths if fnmatchcase(path, condition.pattern)]
             passed = bool(matches) if condition.kind == "diff_touches" else not matches
-            evidence = f"glob: {condition.pattern} / 一致: {', '.join(matches) or 'なし'}"
+            matched_paths = tuple(matches)
+            joined = ", ".join(matches) or UI["none"].get(resolved)
+            evidence = render(
+                UI["evidence_diff_glob"], resolved, pattern=condition.pattern, matches=joined
+            )
         elif condition.kind == "test_added_for":
-            triggered = any(fnmatchcase(path, condition.path) for path in paths)
+            matches = [path for path in paths if fnmatchcase(path, condition.path)]
+            triggered = bool(matches)
             passed = not triggered or tests_changed
-            evidence = f"対象変更: {'あり' if triggered else 'なし'} / テスト追加・変更: {'あり' if tests_changed else 'なし'}"
+            matched_paths = tuple(matches)
+            evidence = render(
+                UI["evidence_test_added_for"],
+                resolved,
+                triggered=UI["yes"] if triggered else UI["no"],
+                tests_changed=UI["yes"] if tests_changed else UI["no"],
+            )
         if not passed:
             status = "failed"
         results.append(
@@ -227,6 +255,7 @@ def evaluate(
                 status,
                 evidence,
                 condition.severity,
+                matched_paths,
             )
         )
     return results
