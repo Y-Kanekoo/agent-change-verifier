@@ -430,6 +430,82 @@ def test_action_fork_pr_criteria_trust_boundary(
     assert [n["descriptor"]["id"] for n in notices] == ["CRITERION_NOT_RUN"]
 
 
+def test_action_fork_pr_rejects_symlink_and_parent_symlink_escapes(
+    stale_repo: tuple[Path, dict[str, str]], tmp_path: Path
+) -> None:
+    """P1-1: fork PR の criteria.toml や親ディレクトリのリンクによる境界迂回を拒否する。"""
+    root, shas = stale_repo
+    event = ("pull_request", shas["main"], shas["pr_good"])
+    marker = tmp_path / "ran.txt"
+    outside_dir = tmp_path / "outside_examples"
+    outside_dir.mkdir()
+    outside_criteria = outside_dir / "criteria.toml"
+    outside_criteria.write_text(
+        f'[[criteria]]\nid = "c"\ndescription = "d"\nkind = "command"\n'
+        f'command = [{json.dumps(sys.executable)}, "-c", '
+        f"\"from pathlib import Path; Path({str(marker)!r}).write_text('ran')\"]\n",
+        encoding="utf-8",
+    )
+    inside = root / "in_repo.toml"
+    inside.write_text(outside_criteria.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # 1. ワークスペース内のファイルリンクが外部の条件ファイルを指すケース
+    file_link = root / "link.toml"
+    file_link.symlink_to(outside_criteria)
+    # 2. ワークスペース内の親ディレクトリリンクが外部ディレクトリを指すケース
+    dir_link = root / "dir_link"
+    dir_link.symlink_to(outside_dir)
+    # 3. ワークスペース自体への別名リンク（macOS の /var -> /private/var 相当）
+    ws_alias = tmp_path / "ws_alias"
+    ws_alias.symlink_to(root)
+    # 4. 外部からワークスペース内を指すリンク
+    back_link = tmp_path / "back.toml"
+    back_link.symlink_to(inside)
+
+    for bad_criteria in (
+        "link.toml",
+        "dir_link/criteria.toml",
+        str(ws_alias / "link.toml"),
+        str(ws_alias / "in_repo.toml"),
+        str(ws_alias / "dir_link/criteria.toml"),
+        str(back_link),
+        ".",
+    ):
+        code, outs, _, out, _ = run_action(
+            root,
+            tmp_path,
+            event,
+            head_repo="evil/repo",
+            criteria=bad_criteria,
+            run_commands="true",
+        )
+        assert (code, outs) == (2, {"exit-code": "2", "sarif-path": ""}), bad_criteria
+        assert "outside the workspace" in out, bad_criteria
+        assert not marker.exists(), bad_criteria
+
+    # 5. 正当な外部の信頼済み条件ファイル（絶対パス・相対パス・前方一致名の兄弟ディレクトリ）は許可。
+    sibling_dir = tmp_path / f"{root.name}_trusted"
+    sibling_dir.mkdir()
+    sibling_criteria = sibling_dir / "criteria.toml"
+    sibling_criteria.write_text(outside_criteria.read_text(encoding="utf-8"), encoding="utf-8")
+    for ok_criteria in (
+        str(outside_criteria),
+        f"../{outside_dir.name}/criteria.toml",
+        str(sibling_criteria),
+    ):
+        marker.unlink(missing_ok=True)
+        code, outs, _, _, _ = run_action(
+            root,
+            tmp_path,
+            event,
+            head_repo="evil/repo",
+            criteria=ok_criteria,
+            run_commands="true",
+        )
+        assert (code, outs["exit-code"]) == (0, "0"), ok_criteria
+        assert marker.read_text(encoding="utf-8") == "ran", ok_criteria
+
+
 # --- コマンド 1 回実行、条件ファイル内外、SARIF 先、シェル記号、モジュール乗っ取り ---
 
 
@@ -697,6 +773,140 @@ def test_action_distinguishes_python_startup_failure_from_findings(
     )
     assert (code, outs) == (2, {"exit-code": "2", "sarif-path": ""})
     assert stale_sarif.read_text(encoding="utf-8") == stale_content
+
+
+def test_action_python_launch_failure_maps_to_exit_2_and_writes_output(
+    stale_repo: tuple[Path, dict[str, str]], tmp_path: Path
+) -> None:
+    """P2-1: Python が最初から起動しない場合も exit-code=2 と ::error を出して終了コード 2 にする。"""
+    root, shas = stale_repo
+    event = ("pull_request", shas["main"], shas["pr_good"])
+    stale_sarif = tmp_path / "stale_launch.sarif"
+    stale_sarif.write_text('{"version": "2.1.0", "runs": []}', encoding="utf-8")
+
+    always_exit_1 = tmp_path / "exit1_python"
+    always_exit_1.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    always_exit_1.chmod(0o755)
+
+    empty_python = tmp_path / "empty_python"
+    empty_python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    empty_python.chmod(0o755)
+
+    second_call_fails = tmp_path / "second_fail_python"
+    marker = tmp_path / "called_once"
+    second_call_fails.write_text(
+        f"#!/bin/bash\n"
+        f"if [ -f {json.dumps(str(marker))} ]; then exit 1; fi\n"
+        f": > {json.dumps(str(marker))}\n"
+        f'exec {json.dumps(sys.executable)} "$@"\n',
+        encoding="utf-8",
+    )
+    second_call_fails.chmod(0o755)
+
+    for bad_py in ("/nonexistent/acv-python", str(always_exit_1), str(empty_python)):
+        for sarif_file in ("", str(stale_sarif)):
+            for fail_on_findings in ("true", "false"):
+                code, outs, _, out, _ = run_action(
+                    root,
+                    tmp_path,
+                    event,
+                    python=bad_py,
+                    sarif_file=sarif_file,
+                    fail_on_findings=fail_on_findings,
+                )
+                assert (code, outs) == (2, {"exit-code": "2", "sarif-path": ""})
+                assert "Could not start Python" in out
+    assert stale_sarif.read_text(encoding="utf-8") == '{"version": "2.1.0", "runs": []}'
+
+    # 1回目の random（token）は成功し、2回目の random（既定 target の接尾辞）で失敗するケース。
+    code, outs, _, out, _ = run_action(root, tmp_path, event, python=str(second_call_fails))
+    assert (code, outs) == (2, {"exit-code": "2", "sarif-path": ""})
+    assert "Could not start Python" in out
+
+    # fork PR の境界検査中に Python が起動失敗した場合も exit-code=2 を出力する。
+    outside = tmp_path / "outside_ok.toml"
+    outside.write_text(
+        '[[criteria]]\nid = "c"\ndescription = "d"\nkind = "command"\ncommand = ["true"]\n',
+        encoding="utf-8",
+    )
+    code, outs, _, out, _ = run_action(
+        root,
+        tmp_path,
+        event,
+        head_repo="evil/repo",
+        python=str(always_exit_1),
+        criteria=str(outside),
+        run_commands="true",
+    )
+    assert (code, outs) == (2, {"exit-code": "2", "sarif-path": ""})
+    assert "Could not start Python" in out
+
+
+def test_action_merges_python_stderr_into_stop_commands_block(
+    stale_repo: tuple[Path, dict[str, str]], tmp_path: Path
+) -> None:
+    """P2-6: 2>&1 により Python の stderr がすべて stop-commands 内の stdout へ統合される。"""
+    root, shas = stale_repo
+    good_event = ("pull_request", shas["main"], shas["pr_good"])
+
+    # merge-base=false では base_diverged の案内が stderr に書かれる。
+    code, outs, _, out, err = run_action(root, tmp_path, good_event, merge_base="false")
+    assert (code, outs["exit-code"]) == (1, "1")
+    assert err == ""
+    match = re.search(r"^::stop-commands::([0-9a-f]{32})$", out, re.MULTILINE)
+    assert match is not None
+    token = match.group(1)
+    start = match.end()
+    end = out.index(f"\n::{token}::\n", start)
+    stopped_body = out[start:end]
+    assert "The base has commits that are not in the head" in stopped_body
+
+    # 参照解決エラー（stderr 出力）も stop-commands 内に収まり、ステップの stderr は空になる。
+    code, outs, _, out, err = run_action(root, tmp_path, good_event, base="nosuch-::error::fake")
+    assert (code, outs) == (2, {"exit-code": "2", "sarif-path": ""})
+    assert err == ""
+    match = re.search(r"^::stop-commands::([0-9a-f]{32})$", out, re.MULTILINE)
+    assert match is not None
+    token = match.group(1)
+    start = match.end()
+    end = out.index(f"\n::{token}::\n", start)
+    assert "Cannot resolve the ref" in out[start:end]
+
+
+def test_action_exit_trap_resumes_stop_commands_on_early_abort(
+    stale_repo: tuple[Path, dict[str, str]], tmp_path: Path
+) -> None:
+    """P2-6: stop-commands 直後に set -e で途中終了しても EXIT trap が ::<token>:: を出力する。"""
+    root, shas = stale_repo
+    action = load_action()
+    step = action["runs"]["steps"][1]
+    script: str = step["run"]
+    assert script.count("status=0\n") == 1
+    aborted_script = script.replace("status=0\n", "false\nstatus=0\n", 1)
+
+    event = ("pull_request", shas["main"], shas["pr_good"])
+    env = build_action_env(action, event)
+    out_file = tmp_path / "exit_trap_output"
+    out_file.write_text("", encoding="utf-8")
+    full_env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_OUTPUT": str(out_file),
+        "RUNNER_TEMP": str(tmp_path),
+        **env,
+    }
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", aborted_script],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=full_env,
+    )
+    assert proc.returncode != 0
+    match = re.search(r"^::stop-commands::([0-9a-f]{32})$", proc.stdout, re.MULTILINE)
+    assert match is not None, proc.stdout
+    token = match.group(1)
+    assert proc.stdout.count(f"\n::{token}::\n") == 1, proc.stdout
 
 
 @pytest.mark.parametrize(

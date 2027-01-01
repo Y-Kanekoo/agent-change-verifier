@@ -3,9 +3,9 @@
 ## 未リリース
 
 - `--lang en|ja`（CLI の既定は `ja`）、`acv --version`、`python -m agent_change_verifier` を追加。全ルール・全受け入れ条件・全エラー・ヘルプを日英両対応にした（`inspect`・`evaluate`・`to_sarif`・`VerificationError.localized` で未対応言語を `ValueError` で拒否）。
-- SARIF 2.1.0 出力（`--format sarif` および1回実行でログと SARIF を同時に出す `--sarif-file`）を追加。OASIS SARIF 2.1.0 公式スキーマ（errata01）で検証し、`originalUriBaseIds["%SRCROOT%"]`、変更前ルールの行マッピング、条件ファイルの `id` 行検出とリポジトリ外条件の振り分けに対応。
-- 出力境界の保護を追加: UTF-8 以外の標準出力（`cp1252`・`cp932`・`ascii` 等）での安全な出力、孤立サロゲートと制御文字の無害化、`GITHUB_ACTIONS=true` 時のログコマンド（`##[`・行頭の `::`）の無害化。
-- GitHub Actions 用の複合 Action（`action.yml`）を追加（既定 `lang: en`・`merge-base: true`、1回実行、`python -I` 隔離、CSPRNG `::stop-commands::` と `EXIT`/`INT`/`TERM` trap、`run-commands` のイベント・fork PR 信頼境界、Python 起動失敗と検証不合格の終了コード分離）。
+- SARIF 2.1.0 出力（`--format sarif` および1回実行でログと SARIF を同時に出す `--sarif-file`）を追加。OASIS SARIF 2.1.0 公式スキーマ（errata01）で検証し、`originalUriBaseIds["%SRCROOT%"]`、変更前ルールの行マッピング、条件ファイルの `id` 行検出とリポジトリ外条件の振り分け、`--sarif-file` の事前検査（非通常ファイル・書き込み不可の親ディレクトリをコマンド実行前に拒否）に対応。
+- 出力境界の保護を追加: UTF-8 以外の標準出力（`cp1252`・`cp932`・`ascii` 等）での安全な出力、閉じた標準出力（`>&-` / `BrokenPipeError`）での終了コード維持、孤立サロゲートと制御文字の無害化、`GITHUB_ACTIONS=true` 時のログコマンド（`##[`・行頭の `::`）の無害化。
+- GitHub Actions 用の複合 Action（`action.yml`）を追加（既定 `lang: en`・`merge-base: true`、1回実行、`python -I` 隔離、CSPRNG `::stop-commands::` と `EXIT`/`INT`/`TERM` trap、`run-commands` のイベント・fork PR 信頼境界（解決前・解決後の両パスでシンボリックリンクや親ディレクトリリンクによる迂回を拒否）、Python の初回起動失敗を含む起動エラーと検証不合格の `exit-code` 分離）。
 - **今までと変わる点**: `\` を含む名前、`D:x` のようにドライブに見える名前、`.GIT` や `GIT~1` など `.git` を指しうる名前、`.` や空の要素を含む名前（`./a.py`、`a/` など）が比較元か比較先にあると、macOS と Linux でも終了コード 2 で止まるようにした。Windows でリポジトリの外や `.git` を指すことを防ぐ。受け入れ条件の `path` も同じ規則で検査する。エラーには原因の名前を示す。
 - **今までと変わる点**: 作業ツリーとの比較に Git 2.34 以上が必要になった。
 - サブモジュールのコミットが手元にないと終了コード 2 になる問題を修正。サブモジュールは比較しない。

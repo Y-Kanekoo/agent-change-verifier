@@ -8,7 +8,8 @@ import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from typing import TextIO
+from enum import Enum
+from typing import Literal, TextIO
 
 SURROGATE = re.compile("[\ud800-\udfff]")
 # タブは1行の表示を壊さないため残す。
@@ -88,6 +89,10 @@ def dump(
     return text.replace("##[", "#\\u0023[") if escape_actions else text
 
 
+class _Default(Enum):
+    STDOUT = 0
+
+
 @contextmanager
 def escape_unencodable_output() -> Iterator[None]:
     r"""端末の文字コードにない文字を \xNN などで表示し、例外による終了コード 1 を防ぐ。
@@ -96,7 +101,7 @@ def escape_unencodable_output() -> Iterator[None]:
     終了時に元の設定へ戻す。
     """
     stream = sys.stdout
-    if not isinstance(stream, io.TextIOWrapper):
+    if not isinstance(stream, io.TextIOWrapper) or stream.closed:
         yield
         return
     errors = stream.errors
@@ -108,9 +113,14 @@ def escape_unencodable_output() -> Iterator[None]:
             stream.reconfigure(errors=errors)
 
 
-def write(text: str, stream: TextIO | None = None) -> None:
+def write(
+    text: str,
+    stream: TextIO | None | Literal[_Default.STDOUT] = _Default.STDOUT,
+) -> None:
     """出力先の文字コードで表せない文字を backslashreplace で安全に書き出す。"""
-    target = sys.stdout if stream is None else stream
+    target = sys.stdout if stream is _Default.STDOUT else stream
+    if target is None or getattr(target, "closed", False):
+        return
     encoding = getattr(target, "encoding", None)
     if encoding is not None:
         try:
@@ -119,4 +129,5 @@ def write(text: str, stream: TextIO | None = None) -> None:
             codec = "ascii"
         if codec != "utf-8":
             text = text.encode(codec, errors="backslashreplace").decode(codec)
-    target.write(text)
+    with suppress(BrokenPipeError):
+        target.write(text)

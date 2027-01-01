@@ -4,6 +4,7 @@ import argparse
 import logging
 import os
 import secrets
+import stat
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -52,13 +53,30 @@ def make_parser_class(lang: Lang) -> type[argparse.ArgumentParser]:
     return LocalizedParser
 
 
+def _check_sarif_target(path: Path) -> None:
+    """既存の出力先がある場合は通常ファイル（または通常ファイルへのリンク）だけを許可する。"""
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise VerificationError(ERRORS["bad_sarif_path"])
+
+
 def check_sarif_output(raw: str) -> Path:
-    """コマンド条件を実行する前に、明らかに書けない出力先を拒否する。"""
+    """コマンド条件を実行する前に、書けない出力先を拒否する。"""
     if not raw or raw.endswith(("/", "\\")):
         raise VerificationError(ERRORS["bad_sarif_path"])
     path = Path(raw)
-    if not path.name or path.is_dir() or not path.parent.is_dir():
+    if not path.name or not path.parent.is_dir():
         raise VerificationError(ERRORS["bad_sarif_path"])
+    _check_sarif_target(path)
+    probe = path.with_name(f".acv-{secrets.token_hex(8)}.tmp")
+    stream = probe.open("x", encoding="utf-8")
+    try:
+        stream.close()
+    finally:
+        probe.unlink(missing_ok=True)
     return path
 
 
@@ -68,6 +86,7 @@ def write_atomic(path: Path, text: str) -> None:
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(text)
+        _check_sarif_target(path)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)

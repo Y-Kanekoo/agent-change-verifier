@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import socket
+import stat
 import sys
 import tomllib
 from pathlib import Path
@@ -15,9 +17,9 @@ from conftest import commit, write
 
 from agent_change_verifier import REPOSITORY_URI, TOOL_NAME, __version__
 from agent_change_verifier.catalog import CATALOG, LANGS, NOTIFICATIONS, Lang
-from agent_change_verifier.cli import main
+from agent_change_verifier.cli import main, write_atomic
 from agent_change_verifier.models import CriterionResult, Finding
-from agent_change_verifier.repository import Change, Comparison
+from agent_change_verifier.repository import Change, Comparison, VerificationError
 from agent_change_verifier.sarif import (
     SCHEMA_URI,
     fingerprint,
@@ -499,3 +501,211 @@ def test_sarif_non_utf8_filename_percent_encodes_raw_bytes(
         row["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for row in run["results"]
     }
     assert uris == {"test_%FF.py"}
+
+
+def test_sarif_file_rejects_non_regular_files_and_preserves_them(
+    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-2: --sarif-file に FIFO・ソケット・デバイス・非通常リンクを渡しても置き換えず終了コード 2。"""
+    write(repo, "a.py", "x = 1\n")
+    base = commit(repo)
+    counter = tmp_path / "count.txt"
+    criteria = tmp_path / "criteria.toml"
+    script = (
+        f"from pathlib import Path; p = Path({str(counter)!r}); "
+        "n = int(p.read_text()) if p.exists() else 0; p.write_text(str(n + 1))"
+    )
+    criteria.write_text(
+        f'[[criteria]]\nid = "cnt"\ndescription = "count"\nkind = "command"\n'
+        f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(script)}]\n',
+        encoding="utf-8",
+    )
+
+    fifo = tmp_path / "out.fifo"
+    os.mkfifo(fifo)
+    fifo_link = tmp_path / "link.fifo"
+    fifo_link.symlink_to(fifo)
+
+    sock_path = tmp_path / "out.sock"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.bind("../out.sock")
+        non_regular: list[Path] = [fifo, fifo_link, sock_path]
+        if Path("/dev/null").exists():
+            non_regular.append(Path("/dev/null"))
+        for target in non_regular:
+            assert (
+                main(
+                    [
+                        "check",
+                        "--base",
+                        base,
+                        "--head",
+                        base,
+                        "--criteria",
+                        str(criteria),
+                        "--run-commands",
+                        "--sarif-file",
+                        str(target),
+                        "--lang",
+                        "en",
+                    ]
+                )
+                == 2
+            ), target
+            capsys.readouterr()
+        assert not counter.exists()
+        assert stat.S_ISFIFO(fifo.lstat().st_mode)
+        assert fifo_link.is_symlink()
+        assert stat.S_ISSOCK(sock_path.lstat().st_mode)
+    finally:
+        sock.close()
+
+    # write_atomic を直接 FIFO に呼んだ場合も、一時ファイルを残さず拒否して FIFO を保つ。
+    with pytest.raises(VerificationError):
+        write_atomic(fifo, "{}\n")
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+    assert not list(tmp_path.glob(".acv-*.tmp"))
+
+    # コマンド実行中に --sarif-file の位置へ FIFO が作られた場合も置き換えない。
+    race_target = tmp_path / "race.sarif"
+    race_criteria = tmp_path / "race.toml"
+    race_script = f"import os; os.mkfifo({str(race_target)!r})"
+    race_criteria.write_text(
+        f'[[criteria]]\nid = "mk"\ndescription = "mkfifo"\nkind = "command"\n'
+        f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(race_script)}]\n',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "check",
+                "--base",
+                base,
+                "--head",
+                base,
+                "--criteria",
+                str(race_criteria),
+                "--run-commands",
+                "--sarif-file",
+                str(race_target),
+                "--lang",
+                "en",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+    assert stat.S_ISFIFO(race_target.lstat().st_mode)
+    assert not list(tmp_path.glob(".acv-*.tmp"))
+
+    # 通常ファイルへのシンボリックリンクは従来どおりリンクだけを置換し、参照先は保つ。
+    real_target = tmp_path / "real.sarif"
+    real_target.write_text("original", encoding="utf-8")
+    reg_link = tmp_path / "reg_link.sarif"
+    reg_link.symlink_to(real_target)
+    assert (
+        main(
+            [
+                "check",
+                "--base",
+                base,
+                "--head",
+                base,
+                "--sarif-file",
+                str(reg_link),
+                "--lang",
+                "en",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert not reg_link.is_symlink() and reg_link.is_file()
+    assert real_target.read_text(encoding="utf-8") == "original"
+    validate_sarif(json.loads(reg_link.read_text(encoding="utf-8")), "en")
+
+
+def test_sarif_file_unwritable_parent_fails_before_running_commands(
+    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-3: 書き込み不可の親ディレクトリはコマンド実行前に終了コード 2 で拒否する。"""
+    write(repo, "a.py", "x = 1\n")
+    base = commit(repo)
+    counter = tmp_path / "count.txt"
+    criteria = tmp_path / "criteria.toml"
+    script = f"from pathlib import Path; Path({str(counter)!r}).write_text('ran')"
+    criteria.write_text(
+        f'[[criteria]]\nid = "cnt"\ndescription = "count"\nkind = "command"\n'
+        f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(script)}]\n',
+        encoding="utf-8",
+    )
+
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    readonly.chmod(0o555)
+    try:
+        code = main(
+            [
+                "check",
+                "--base",
+                base,
+                "--head",
+                base,
+                "--criteria",
+                str(criteria),
+                "--run-commands",
+                "--sarif-file",
+                str(readonly / "out.sarif"),
+                "--lang",
+                "en",
+            ]
+        )
+        assert code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "File operation failed" in captured.err
+        assert not counter.exists()
+        assert list(readonly.iterdir()) == []
+    finally:
+        readonly.chmod(0o755)
+
+
+def test_sarif_file_keeps_actions_command_markers_unescaped_when_in_actions(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P2-6: GITHUB_ACTIONS=true でも --sarif-file は actions_safe=False で ##[ を加工しない。"""
+    write(repo, "a.py", "x = 1\n")
+    base = commit(repo)
+    write(repo, "a.py", "x = 1  # " + "noqa ##[error]fake\n")
+    head = commit(repo)
+    target = tmp_path / "out.sarif"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+
+    code = main(
+        [
+            "check",
+            "--base",
+            base,
+            "--head",
+            head,
+            "--format",
+            "sarif",
+            "--sarif-file",
+            str(target),
+            "--lang",
+            "en",
+        ]
+    )
+    assert code == 0
+    stdout = capsys.readouterr().out
+    assert "##[" not in stdout
+    assert "#\\u0023[" in stdout
+
+    raw_file = target.read_text(encoding="utf-8")
+    assert "##[error]fake" in raw_file
+    assert "#\\u0023[" not in raw_file
+    validate_sarif(json.loads(raw_file), "en")

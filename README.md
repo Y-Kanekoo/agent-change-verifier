@@ -40,7 +40,7 @@ acv --version
 
 - `--head` の省略が「作業ツリー」です。文字列の `作業ツリー` を引数には渡しません。
 - `--lang en|ja` でメッセージの表示言語を切り替えられます（CLI の既定は `ja`、`check` の前後どちらにも指定可能）。`python -m agent_change_verifier` でも同じ CLI を実行できます。
-- `--format sarif` は SARIF 2.1.0 を標準出力へ ASCII で出力します。`--sarif-file PATH` を指定すると、選んだ形式（`text` / `json`）を標準出力へ出しつつ、1回の実行で SARIF 2.1.0 ファイルを原子的に書き出します。親ディレクトリは自動作成せず、存在しない親・ディレクトリ・空文字列はコマンド実行前に終了コード 2 で拒否します。
+- `--format sarif` は SARIF 2.1.0 を標準出力へ ASCII で出力します。`--sarif-file PATH` を指定すると、選んだ形式（`text` / `json` / `sarif`）を標準出力へ出しつつ、1回の実行で SARIF 2.1.0 ファイルを原子的に書き出します。親ディレクトリは自動作成せず、存在しない親・書けないディレクトリ・ディレクトリや FIFO/デバイス等の通常ファイル以外・空文字列はコマンド実行前に終了コード 2 で拒否します。
 - `GITHUB_ACTIONS=true` のときは、ログのコマンドとして解釈されうる `##[` と行頭の `::` を自動で無害化します（JSON / 標準出力の SARIF では `##[` を `#\u0023[` にエスケープし、読み込んだ値は変えません）。UTF-8 以外の標準出力（`cp1252`・`cp932`・`ascii` 等）では JSON を ASCII で出力し、テキストの表現不能文字は `\xNN` / `\uNNNN` へ置き換えて異常終了を防ぎます。
 - 既定では base と head の内容を直接比較します。分岐後に base へ入ったテストなどは、head で削除されたように見えます。base に head へ取り込まれていないコミットがあると、テキスト形式では標準エラーに案内を1行出します（判定と終了コードは変わりません）。
 - `--merge-base` を付けると、base と head（省略時は `HEAD`）の共通の祖先を比較元にします。共通の祖先がない場合、複数ある場合、履歴が浅くて見つからないか確定できない場合は終了コード 2 です。直接比較へは切り替えません。GitHub Actions の `actions/checkout` では `fetch-depth: 0` を指定してください。
@@ -215,7 +215,7 @@ jobs:
 - 主な入力: `base`、`head`、`merge-base`（既定 `true`）、`criteria`、`run-commands`（既定 `false`）、`fail-on`（既定 `error`）、`fail-on-findings`（既定 `true`）、`format`（`text` または `json`、既定 `text`）、`lang`（`en` または `ja`、既定 `en`）、`sarif-file`。出力: `exit-code`、`sarif-path`。
 - PR は workflow やリポジトリ内の条件ファイル自体も変更できるため、必須チェック（Branch Protection / Rulesets）と `CODEOWNERS` を併用してください。
 - `run-commands: "true"` は `push`、`pull_request`、`merge_group`、`schedule`、`workflow_dispatch` でのみ許可されます（`pull_request_target`、`workflow_run`、`issue_comment` 等では終了コード 2）。
-- fork からの PR で `run-commands: "true"` を使うには、base ブランチから取り出したワークスペース外の条件ファイルが必要です（ただし実行されるコードは PR のものなので、self-hosted runner では使わないでください）:
+- fork からの PR で `run-commands: "true"` を使うには、base ブランチから取り出したワークスペース外の条件ファイルが必要です（ワークスペース内のファイルや親ディレクトリのシンボリックリンク経由で外を指す経路も、解決前・解決後の両方で検査して終了コード 2 で拒否します。ただし実行されるコードは PR のものなので、self-hosted runner では使わないでください）:
 
 ```yaml
 - env:
@@ -231,6 +231,8 @@ jobs:
   - GitHub は[指摘の全行が PR の差分にある場合だけ](https://docs.github.com/en/code-security/concepts/code-scanning/code-scanning-alerts) PR 上に表示します。削除されたテストは Code Scanning だけでは PR に表示されない可能性が高いため、合否の判定は Action の終了コードで行い、SARIF は補助として使ってください。
   - GitHub は通知（`toolExecutionNotifications`）からアラートを作りません。リポジトリ外の条件ファイルを使い、`command` や `diff_touches` が不合格になった場合、Code Scanning の表示は 0 件になりえます。`fail-on-findings: false` にして Code Scanning だけで合否を決めないでください。
 - Action を使わずに `acv check` を直接実行する場合も、`GITHUB_ACTIONS=true` の環境ではログのコマンドを自動で無害化します。
+- Python の起動失敗（実行ファイルの欠如や起動時の終了コード 1 等）は検査不合格（`1`）と分離し、`exit-code=2` を出力して失敗させます。
+- **実行環境の制限**: `container:` を指定したジョブでは GitHub Actions runner の制約（`actions/runner#2185`）により `github.action_path` がホスト側のパスとなり Action が失敗する可能性があります。通常のホストランナー（`ubuntu-latest` 等）で利用してください。
 
 ### 姉妹ツール（`agents-md-lint`）の Action との違い
 

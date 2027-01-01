@@ -877,15 +877,122 @@ def test_github_actions_log_command_neutralization(
     assert "##[" not in err and err.count("\n") == 1
     assert not [line for line in err.splitlines() if line.lstrip().startswith("::")]
 
-    # 英語の引数エラーも無害化されること
+    # 英語の引数エラーも改行・制御文字・Actions コマンドが無害化されること（P2-6: one_line）
     with pytest.raises(SystemExit) as exited:
-        main(["--lang", "en", "check", "--base", "HEAD", "--bad=##[error]x"])
+        main(["--lang", "en", "check", "--base", "HEAD", "--bad=##[error]x\n::error::pwn\x1b[31m"])
     assert exited.value.code == 2
-    assert "##[" not in capsys.readouterr().err
+    arg_err = capsys.readouterr().err
+    assert "##[" not in arg_err
+    assert arg_err.count("\n") == 1
+    assert "\x1b" not in arg_err
+    assert "\\n" in arg_err and "\\x1b" in arg_err
+    assert not [line for line in arg_err.splitlines() if line.lstrip().startswith("::")]
 
-    # GITHUB_ACTIONS 未設定時は加工しない
+    # GITHUB_ACTIONS 未設定時は加工しない（ただし英語の引数エラーの one_line 無害化は維持する）
     monkeypatch.delenv("GITHUB_ACTIONS")
+    with pytest.raises(SystemExit) as exited:
+        main(["--lang", "en", "check", "--base", "HEAD", "--bad=a\nb\x1b[1m"])
+    assert exited.value.code == 2
+    plain_arg_err = capsys.readouterr().err
+    assert plain_arg_err.count("\n") == 1
+    assert "\x1b" not in plain_arg_err
+    assert "\\n" in plain_arg_err and "\\x1b" in plain_arg_err
     assert log_text("##[error]raw") == "##[error]raw"
     assert "##[" in dump({"v": "##[error]raw"})
     assert main(["check", "--base", base, "--head", head]) == 0
     assert "##[error]fake" in capsys.readouterr().out
+
+
+def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: 標準出力が閉じていても（>&- / closed / BrokenPipeError）終了コード 0/1 を維持する。"""
+    write(repo, "tests/test_a.py", BASE_TEST)
+    base = commit(repo)
+    git_run(repo, "branch", "-M", "main")
+    git_run(repo, "switch", "-qc", "topic")
+    write(repo, "README.md", "ok\n")
+    good_head = commit(repo)
+    (repo / "tests/test_a.py").unlink()
+    bad_head = commit(repo)
+    git_run(repo, "switch", "-q", "main")
+    write(repo, "base_only.txt", "diverged\n")
+    commit(repo)
+    git_run(repo, "switch", "-q", "topic")
+
+    # 1. 実プロセスで fd 1 を閉じた実行（>&-）: 合格は 0、不合格は 1（2 にならない）
+    py = json.dumps(sys.executable)
+    ok_proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"{py} -m agent_change_verifier check --base {base} --head {good_head} >&-",
+        ],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+
+    fail_proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"{py} -m agent_change_verifier check --base {base} --head {bad_head} >&-",
+        ],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert fail_proc.returncode == 1, fail_proc.stderr
+
+    # 2. fd 2 を閉じた実行（2>&-）: stderr 向けの案内が stdout へ漏れ出ない
+    no_err_proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"{py} -m agent_change_verifier check --base main --head {good_head} --lang en 2>&-",
+        ],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert no_err_proc.returncode == 0
+    assert "Result: PASSED" in no_err_proc.stdout
+    assert "The base has commits" not in no_err_proc.stdout
+
+    # 3. sys.stdout is None / closed stream / BrokenPipeError のインプロセス検証
+    class BrokenPipeStream:
+        encoding = "utf-8"
+
+        def write(self, text: str) -> int:
+            raise BrokenPipeError("pipe closed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", None)
+        assert main(["check", "--base", base, "--head", good_head]) == 0
+        write_output("ignored")
+
+    buf = io.StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", buf)
+        write_output("dropped", None)
+    assert buf.getvalue() == ""
+
+    closed_sio = io.StringIO()
+    closed_sio.close()
+    write_output("ignored", closed_sio)
+
+    closed_wrapper = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    closed_wrapper.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", closed_wrapper)
+        with escape_unencodable_output():
+            write_output("ignored")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", cast(Any, BrokenPipeStream()))
+        assert main(["check", "--base", base, "--head", good_head]) == 0

@@ -111,9 +111,15 @@ runs:
             *) reject "run-commands is not allowed for this event" "このイベントでは run-commands を使えません" ;;
           esac
           # fork の PR は、リポジトリ内の条件ファイルを書き換えて任意のコマンドを指定できる。
-          if [ "$ACV_EVENT" = pull_request ] && [ "$ACV_EVENT_HEAD_REPO" != "$ACV_REPOSITORY" ] && [ -n "$ACV_CRITERIA" ] &&
-            ! "$ACV_PYTHON" -I -c 'import sys; from pathlib import Path; p, w = (Path(a).resolve() for a in sys.argv[1:]); sys.exit(p.is_relative_to(w))' "$ACV_CRITERIA" .; then
-            reject "run-commands on fork pull requests needs a criteria file outside the workspace" "fork の PR で run-commands を使うには、ワークスペースの外にある条件ファイルが必要です"
+          # 解決前（論理パス）と解決後（realpath）の両方で、自身や親がワークスペースと同じなら拒否する。
+          if [ "$code" -eq 0 ] && [ "$ACV_EVENT" = pull_request ] && [ "$ACV_EVENT_HEAD_REPO" != "$ACV_REPOSITORY" ] && [ -n "$ACV_CRITERIA" ]; then
+            check_rc=0
+            "$ACV_PYTHON" -I -c 'import os, sys; from pathlib import Path; p, w = sys.argv[1:]; q = [d for x in (os.path.abspath(p), os.path.realpath(p)) for d in (Path(x), *Path(x).parents)]; sys.exit(10 if any(d.exists() and d.samefile(w) for d in q) else 0)' "$ACV_CRITERIA" . || check_rc=$?
+            if [ "$check_rc" -eq 10 ]; then
+              reject "run-commands on fork pull requests needs a criteria file outside the workspace" "fork の PR で run-commands を使うには、ワークスペースの外にある条件ファイルが必要です"
+            elif [ "$check_rc" -ne 0 ]; then
+              reject "The check could not run. Could not start Python" "検査を実行できませんでした。Python を起動できません"
+            fi
           fi
         fi
         tmp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
@@ -131,15 +137,31 @@ runs:
 
         sarif=""
         if [ "$code" -eq 0 ]; then
-          random() { "$ACV_PYTHON" -I -c 'import secrets; print(secrets.token_hex(16))' | tr -d '\r'; }
-          target="${ACV_SARIF_FILE:-$tmp_dir/agent-change-verifier-$(random).sarif}"
+          random() {
+            local value=""
+            value="$("$ACV_PYTHON" -I -c 'import secrets; print(secrets.token_hex(16))' | tr -d '\r')" || return 1
+            [[ "$value" =~ ^[0-9a-f]{32}$ ]] || return 1
+            printf '%s' "$value"
+          }
+          token=""
+          suffix=""
+          if ! token="$(random)"; then
+            reject "The check could not run. Could not start Python" "検査を実行できませんでした。Python を起動できません"
+          elif [ -n "$ACV_SARIF_FILE" ]; then
+            target="$ACV_SARIF_FILE"
+          elif suffix="$(random)"; then
+            target="$tmp_dir/agent-change-verifier-$suffix.sarif"
+          else
+            reject "The check could not run. Could not start Python" "検査を実行できませんでした。Python を起動できません"
+          fi
+        fi
+        if [ "$code" -eq 0 ]; then
           args=(check "--base=$base" "--format=$ACV_FORMAT" "--fail-on=$ACV_FAIL_ON" "--lang=$ACV_LANG" "--sarif-file=$target")
           if [ -n "$head" ]; then args+=("--head=$head"); fi
           if [ "$ACV_MERGE_BASE" = true ]; then args+=(--merge-base); fi
           if [ -n "$ACV_CRITERIA" ]; then args+=("--criteria=$ACV_CRITERIA"); fi
           if [ "$ACV_RUN_COMMANDS" = true ]; then args+=(--run-commands); fi
           # 検査結果には PR の内容が含まれる。ログのコマンドとして解釈させない。途中で終わっても必ず再開する。
-          token="$(random)"
           resume() { trap - EXIT INT TERM; printf '\n::%s::\n' "$token"; }
           trap resume EXIT
           trap 'resume; exit 130' INT
