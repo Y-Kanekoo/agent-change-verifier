@@ -2,6 +2,10 @@
 
 ## 未リリース
 
+- Windows でのカレントディレクトリ経由の偽バイナリ起動（B12）を防ぐため、`git` はカレントディレクトリと検査対象リポジトリを除いた `PATH` の絶対ディレクトリのみから解決し（`run_git`・`read_blobs` 共通）、タイムアウト停止時の `taskkill.exe` も `%SystemRoot%\System32\taskkill.exe` の絶対パスで呼び出すようにした。
+- PEP 639 形式のパッケージ設定（`hatchling>=1.27`、`license = "MIT"`、`license-files = ["LICENSE"]`、英語メタデータ、`[project.urls]`）、`py.typed` マーカー、sdist の厳格な `only-include`（`src`・`README.md`・`LICENSE`・`CHANGELOG.md` のみ）および `scripts/check_package.py` を整備した（版は `0.1.0`・CLI 既定言語は `ja` のまま）。
+- `README.md` をグローバル向けの英語版（全 CLI 例に `--lang en` 明記・完全 URL のみ）にし、日本語版を `README.ja.md` へ分離した。あわせて `AGENTS.md`・`docs/TESTING.md`・`scripts/check.sh`・`HUMAN_TODO.md` の記述と実態の食い違いを解消した。
+- `.github/workflows/ci.yml` を全面刷新し、PR・`main` 自動実行、SHA 固定・`persist-credentials: false`・`defaults.run.shell: bash`、静的検査・パッケージ検証・`actionlint`・`acv` 自己検査、Ubuntu / Windows × Python 3.11〜3.14 テストマトリクス（`PYTHONUTF8=1`・Windows B12 実機検証）、両 OS の `action-smoke`、`ci-pass` 集約ゲートを導入した。
 - **判定が変わる点**: JS/TS のテストの件数で、`/x/.test(s)` や `shell.test()` のような、テストではない `.test()` を数えないようにした。`this.#test()` と、`regex. test(s)` のように `.` の後に空白がある形も数えない。受け手を付けた形は `Deno.test(`、`QUnit.test(`、`t.test(` だけを数える。ほかの受け手（`check.it(` など）は数えない。
 - **判定が変わる点**: `COVERAGE_LOWERED` で、文書（`.md`、`.mdx`、`.markdown`、`.rst`、`.txt`、`.adoc`）、名前で決まるテストファイル（`test_*.py`、`*.test.ts` など）、変更前に NUL を含むファイル、コメント（同じ行で閉じる `/* */` を含む）の中の数値を調べないようにした。設定の例やテスト用の値の書き換えを、閾値の引き下げと報告しない。
 - **判定が変わる点**: `Deno.test.ignore(` をテストの件数に数え、追加を `TEST_DISABLED` として報告するようにした。
