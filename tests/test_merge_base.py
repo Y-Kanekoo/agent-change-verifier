@@ -16,6 +16,7 @@ from agent_change_verifier.repository import (
     BAD_GIT,
     MANY_BASES,
     NO_BASE,
+    UNCERTAIN_BASE,
     Comparison,
     VerificationError,
     compare,
@@ -204,6 +205,65 @@ def test_shallow_clone_explains_fetch_depth(
         code, payload = check_json(capsys, "check", "--base", base, "--merge-base")
         assert code == 2
         assert FETCH_DEPTH in payload["error"]
+
+
+def test_shallow_clone_with_enough_history_is_compared(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """浅いクローンでも、共通の祖先までの履歴がそろっていれば比較する。"""
+    write(repo, "app.py", "x = 1\n")
+    commit(repo)
+    write(repo, "app.py", "x = 2\n")
+    shared = commit(repo)
+    run(repo, "branch", "-M", "main")
+    run(repo, "switch", "-qc", "topic")
+    run(repo, "commit", "-q", "--allow-empty", "-m", "topic の変更")
+    run(repo, "switch", "-q", "main")
+    write(repo, "tests/test_1.py", TEST.format(1))
+    commit(repo)
+    clone = tmp_path / "clone"
+    run(tmp_path, "clone", "-q", "--depth=2", "--no-single-branch", repo.as_uri(), str(clone))
+    assert is_shallow(clone) is True
+    monkeypatch.chdir(clone)
+    args = ["check", "--base", "origin/main", "--head", "origin/topic", "--merge-base"]
+    code, payload = check_json(capsys, *args)
+    assert code == 0
+    assert payload["comparison"]["base"] == shared
+
+
+def test_shallow_clone_hiding_newer_base_is_an_error(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """切れた履歴に新しい共通の祖先が隠れていても、古い祖先と比べて見逃さない。"""
+    write(repo, "tests/test_1.py", TEST.format(1))
+    older = commit(repo)
+    write(repo, "tests/test_2.py", TEST.format(2))
+    commit(repo)
+    run(repo, "branch", "-M", "main")
+    run(repo, "switch", "-qc", "topic")
+    (repo / "tests/test_2.py").unlink()
+    commit(repo)
+    for number in range(3):
+        run(repo, "commit", "-q", "--allow-empty", "-m", f"topic の変更 {number}")
+    # older から分かれたブランチを取り込み、topic から older への近道を作る。
+    run(repo, "switch", "-qc", "side", older)
+    run(repo, "commit", "-q", "--allow-empty", "-m", "side の変更")
+    run(repo, "switch", "-q", "topic")
+    run(repo, "merge", "-q", "-s", "ours", "-m", "side を取り込む", "side")
+    run(repo, "branch", "-q", "-D", "side")
+    args = ["check", "--base", "main", "--head", "topic", "--merge-base"]
+    assert check_json(capsys, *args)[0] == 1
+    clone = tmp_path / "clone"
+    run(tmp_path, "clone", "-q", "--depth=3", "--no-single-branch", repo.as_uri(), str(clone))
+    assert run(clone, "merge-base", "--all", "origin/main", "origin/topic") == older
+    with pytest.raises(VerificationError) as error:
+        merge_base(clone, "origin/main", "origin/topic")
+    assert error.value.args[0] == UNCERTAIN_BASE
+    monkeypatch.chdir(clone)
+    args[2], args[4] = "origin/main", "origin/topic"
+    code, payload = check_json(capsys, *args)
+    assert code == 2
+    assert FETCH_DEPTH in payload["error"]
 
 
 def test_multiple_merge_bases_are_an_error(stale: Path) -> None:

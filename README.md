@@ -37,7 +37,7 @@ acv check --base origin/main --fail-on warning --format json
 
 - `--head` の省略が「作業ツリー」です。文字列の `作業ツリー` を引数には渡しません。
 - 既定では base と head の内容を直接比較します。分岐後に base へ入ったテストなどは、head で削除されたように見えます。base に head へ取り込まれていないコミットがあると、テキスト形式では標準エラーに案内を1行出します（判定と終了コードは変わりません）。
-- `--merge-base` を付けると、base と head（省略時は `HEAD`）の共通の祖先を比較元にします。共通の祖先がない場合、複数ある場合、履歴が浅くて見つからない場合は終了コード 2 です。直接比較へは切り替えません。GitHub Actions の `actions/checkout` では `fetch-depth: 0` を指定してください。
+- `--merge-base` を付けると、base と head（省略時は `HEAD`）の共通の祖先を比較元にします。共通の祖先がない場合、複数ある場合、履歴が浅くて見つからないか確定できない場合は終了コード 2 です。直接比較へは切り替えません。GitHub Actions の `actions/checkout` では `fetch-depth: 0` を指定してください。
 - 終了コード: `0`＝指定閾値の問題なし、`1`＝検出・条件不合格、`2`＝入力・Git・ファイル操作エラー。
 - `--fail-on error` が既定です。`warning` を選ぶと error と warning の両方で終了コード 1 になります。
 - `--criteria` を省略すると差分ルールだけを検査します。条件ファイルは自動実行されません。

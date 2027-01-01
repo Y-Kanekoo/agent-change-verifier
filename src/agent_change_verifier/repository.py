@@ -16,6 +16,7 @@ BAD_GIT = "Git コマンドに失敗しました。参照とリポジトリを�
 SHALLOW_HINT = "浅いクローンです。fetch-depth: 0 で履歴を取得してください。"
 NO_BASE = "比較元と比較先に共通の祖先がありません。"
 NO_BASE_SHALLOW = f"共通の祖先が見つかりません。{SHALLOW_HINT}"
+UNCERTAIN_BASE = f"共通の祖先を確定できません。{SHALLOW_HINT}"
 MANY_BASES = (
     "共通の祖先が複数あります。最新の base を取り込むか、--base に SHA を指定してください。"
 )
@@ -59,6 +60,19 @@ def resolve(root: Path, ref: str) -> str:
     return result.stdout.decode().strip()
 
 
+def has_hidden_history(root: Path, base: str, head: str, found: str) -> bool:
+    """base か head から found までの間で、浅いクローンの履歴が切れているか。
+
+    切れた先に、より新しい共通の祖先が隠れている可能性がある。
+    """
+    if not is_shallow(root):
+        return False
+    path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "shallow")
+    cut = set(Path(os.fsdecode(path).strip()).read_bytes().split())
+    between = git(root, "rev-list", "--end-of-options", base, head, f"^{found}").split()
+    return not cut.isdisjoint(between)
+
+
 def merge_base(root: Path, base: str, head: str) -> str:
     """base と head の共通の祖先。1つに決まらない場合はエラーにする。"""
     result = run_git(root, "merge-base", "--all", "--end-of-options", base, head)
@@ -70,6 +84,9 @@ def merge_base(root: Path, base: str, head: str) -> str:
     if len(found) > 1:
         # 1つを選ぶと、選び方によってテストの削除を見逃しうる。
         raise VerificationError(MANY_BASES)
+    if has_hidden_history(root, base, head, found[0]):
+        # 古い祖先と比べると、その後に base へ入ったテストの削除を見逃しうる。
+        raise VerificationError(UNCERTAIN_BASE)
     return found[0]
 
 
