@@ -204,20 +204,40 @@ def read_disk(root: Path, names: Iterable[str]) -> dict[str, bytes]:
     return files
 
 
+def expected_on_disk(root: Path, names: list[bytes]) -> set[bytes]:
+    """names のうち、ディスクにあるはずのもの。sparse-checkout の範囲外のファイルだけを除く。"""
+    sparse = run_git(root, "config", "--bool", "core.sparseCheckout")
+    if sparse.returncode or sparse.stdout.strip() != b"true":
+        return set(names)
+    data = b"".join(name + b"\0" for name in names)
+    matched = run_git(root, "sparse-checkout", "check-rules", "-z", data=data)
+    if matched.returncode == 129:
+        # Git 2.41 未満には check-rules がない。範囲が分からないため、削除と扱わない。
+        return set()
+    if matched.returncode:
+        # 範囲の定義がない場合など。除外と確かめられないファイルは、見逃さないよう削除と扱う。
+        return set(names)
+    return set(names).intersection(matched.stdout.split(b"\0"))
+
+
 def unhide_changes(root: Path, env: dict[str, str]) -> None:
     """git add が変更を読み飛ばす目印を、一時インデックスから外す。
 
     assume-unchanged と skip-worktree の付いたファイルは、変更しても git add の対象にならない。
-    ただし、ディスクにない skip-worktree（sparse-checkout の範囲外）は、削除と扱わないために残す。
+    ただし、sparse-checkout の範囲外でディスクにないファイルは、削除と扱わないために残す。
     """
     assumed: list[bytes] = []
     skipped: list[bytes] = []
+    absent: list[bytes] = []
     for record in git(root, "ls-files", "-v", "-z", env=env).split(b"\0"):
         tag, name = record[:1], record[2:]
         if tag.islower():
             assumed.append(name)
-        if tag.upper() == b"S" and os.path.lexists(root / os.fsdecode(name)):
-            skipped.append(name)
+        if tag.upper() == b"S":
+            exists = os.path.lexists(root / os.fsdecode(name))
+            (skipped if exists else absent).append(name)
+    if absent:
+        skipped += sorted(expected_on_disk(root, absent))
     for option, names in (("--no-assume-unchanged", assumed), ("--no-skip-worktree", skipped)):
         if names:
             git(

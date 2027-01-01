@@ -378,28 +378,103 @@ def test_assume_unchanged_does_not_hide_deletion(repo: Path) -> None:
     assert "TEST_FILE_DELETED" in rules(compare(repo, base, None).changes)
 
 
-def test_absent_skip_worktree_is_not_deletion(repo: Path) -> None:
+def test_skip_worktree_does_not_hide_deletion(repo: Path, capsys) -> None:
+    """sparse-checkout を使わないリポジトリでは、目印を付けて消したテストも必ず検出する。"""
     write(repo, "tests/test_a.py", TEST.decode())
     base = commit_worktree(repo)
     plumb(repo, "update-index", "--skip-worktree", "tests/test_a.py")
     (repo / "tests/test_a.py").unlink()
-    result = compare(repo, base, None)
-    assert result.changes == []
-    assert result.files == {}
+    for value in (None, "false"):
+        if value:
+            plumb(repo, "config", "core.sparseCheckout", value)
+        result = compare(repo, base, None)
+        assert result.changes == [Change("tests/test_a.py", TEST.decode(), "", True)]
+        assert main(["check", "--base", base]) == 1
+        assert "TEST_FILE_DELETED" in capsys.readouterr().out
 
 
-def test_edits_outside_sparse_checkout_are_detected(repo: Path) -> None:
-    for name in ("in/a.py", "out/test_b.py", "out/test_c.py"):
-        write(repo, name, TEST.decode())
-    base = commit_worktree(repo)
-    plumb(repo, "update-ref", "HEAD", base)
-    plumb(repo, "sparse-checkout", "set", "in")
-    assert not (repo / "out").exists()
+def sparse_repo(root: Path, *options: str) -> str:
+    """in だけをディスクに置く sparse-checkout にし、全ファイルを含むコミットを返す。"""
+    for name in ("in/test_a.py", "in/改 行\n.py", "out/test_b.py", "out/test_c.py"):
+        write(root, name, TEST.decode())
+    base = commit_worktree(root)
+    plumb(root, "update-ref", "HEAD", base)
+    plumb(root, "sparse-checkout", "set", *options, "in")
+    assert not (root / "out").exists()
+    return base
+
+
+SPARSE_MODES = pytest.mark.parametrize(
+    "options", [("--cone",), ("--no-cone",), ("--cone", "--sparse-index")], ids=" ".join
+)
+
+GIT_VERSION = subprocess.check_output(["git", "version"], text=True).split()[2].split(".")
+# これより古い Git は範囲を判定できず、ディスクにない skip-worktree をすべて範囲外と扱う。
+HAS_CHECK_RULES = (int(GIT_VERSION[0]), int(GIT_VERSION[1])) >= (2, 41)
+
+
+@SPARSE_MODES
+def test_edits_outside_sparse_checkout_are_detected(repo: Path, options: tuple[str, ...]) -> None:
+    base = sparse_repo(repo, *options)
     assert compare(repo, base, None).changes == []
     write(repo, "out/test_b.py", WEAK.decode())
     write(repo, "out/new.py", "x\n")
-    changes = compare(repo, base, None).changes
-    assert [change.path for change in changes] == ["out/new.py", "out/test_b.py"]
+    for expected in ("false", "true"):
+        # false なら、Git がディスクにあるファイルの skip-worktree を自動で外す。true なら残る。
+        plumb(repo, "config", "sparse.expectFilesOutsideOfPatterns", expected)
+        changes = compare(repo, base, None).changes
+        assert [change.path for change in changes] == ["out/new.py", "out/test_b.py"]
+
+
+@SPARSE_MODES
+def test_deletion_inside_sparse_checkout_is_detected(repo: Path, options: tuple[str, ...]) -> None:
+    """範囲内のテストは目印を付けて消しても検出し、範囲外のファイルは削除と扱わない。"""
+    base = sparse_repo(repo, *options)
+    config = (repo / ".git/config").read_bytes()
+    names = ["in/test_a.py", "in/改 行\n.py"]
+    for name in names:
+        plumb(repo, "update-index", "--skip-worktree", name)
+        (repo / name).unlink()
+    result = compare(repo, base, None)
+    found = names if HAS_CHECK_RULES else []
+    assert result.changes == [Change(name, TEST.decode(), "", True) for name in found]
+    assert ("TEST_FILE_DELETED" in rules(result.changes)) == HAS_CHECK_RULES
+    assert result.files == {}
+    assert (repo / ".git/config").read_bytes() == config
+
+
+def test_sparse_checkout_without_rules_does_not_hide_deletion(repo: Path) -> None:
+    """設定だけを有効にしても、範囲の定義がなければ除外と認めない。"""
+    write(repo, "tests/test_a.py", TEST.decode())
+    base = commit_worktree(repo)
+    plumb(repo, "config", "core.sparseCheckout", "true")
+    plumb(repo, "update-index", "--skip-worktree", "tests/test_a.py")
+    (repo / "tests/test_a.py").unlink()
+    found = rules(compare(repo, base, None).changes)
+    assert ("TEST_FILE_DELETED" in found) == HAS_CHECK_RULES
+
+
+def test_old_git_without_check_rules_still_compares(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """範囲を判定できない Git では、ディスクにあるファイルの変更だけを検出する。"""
+    base = sparse_repo(repo)
+    write(repo, "out/test_b.py", WEAK.decode())
+    run_git = repository.run_git
+    calls: list[tuple[str, ...]] = []
+
+    def old_git(
+        root: Path, *args: str, **options: dict[str, str] | bytes | None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[0] == "sparse-checkout":
+            calls.append(args)
+            # 未対応の副コマンドと同じ失敗を、本物の Git に起こさせる。
+            args = ("sparse-checkout", "no-such-command")
+        return run_git(root, *args, **options)
+
+    monkeypatch.setattr(repository, "run_git", old_git)
+    assert [change.path for change in compare(repo, base, None).changes] == ["out/test_b.py"]
+    assert calls == [("sparse-checkout", "check-rules", "-z")]
 
 
 @pytest.mark.parametrize("kind", ["autocrlf", "filter"])
