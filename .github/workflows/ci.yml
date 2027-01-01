@@ -105,7 +105,10 @@ jobs:
         run: uv sync --locked --dev
       - name: Windows で Git Bash を PATH の先頭へ配置（WSL bash.exe 回避）
         if: runner.os == 'Windows'
-        run: cygpath -w "$(dirname "$(command -v bash)")" >> "$GITHUB_PATH"
+        run: |
+          bash_dir="$(cygpath -w "$(dirname "$BASH")")"
+          echo "Git Bash dir: $bash_dir"
+          echo "$bash_dir" >> "$GITHUB_PATH"
       - name: unit
         env:
           PYTHONUTF8: "1"
