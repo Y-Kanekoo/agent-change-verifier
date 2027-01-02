@@ -123,7 +123,7 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           uv run --locked python - <<'PY'
-          import os, shutil, subprocess, sys, tempfile
+          import os, shutil, socket, subprocess, sys, tempfile
           from pathlib import Path
 
           prev = Path.cwd()
@@ -141,15 +141,15 @@ jobs:
                   ],
                   check=True,
               )
-              # 検査対象リポジトリ直下に独立動作する本物の実行ファイル（whoami.exe のコピー）を git.exe として置く。
-              whoami = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "whoami.exe"
-              shutil.copyfile(whoami, repo / "git.exe")
+              # 検査対象リポジトリ直下に独立動作する実行ファイル（hostname.exe のコピー）を git.exe として置く。
+              hostname_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
+              shutil.copyfile(hostname_exe, repo / "git.exe")
 
-              # 呼び出し元プロセスの CWD が repo のとき、素の ["git", "/?"] は Windows では repo/git.exe を起動する。
+              # 呼び出し元プロセスの CWD が repo のとき、素の ["git"] は Windows では repo/git.exe を起動する。
               os.chdir(repo)
               try:
-                  raw = subprocess.run(["git", "/?"], capture_output=True, text=True, check=False)
-                  assert "WHOAMI" in (raw.stdout + raw.stderr).upper(), (
+                  raw = subprocess.run(["git"], capture_output=True, text=True, check=False)
+                  assert raw.returncode == 0 and raw.stdout.strip().lower() == socket.gethostname().lower(), (
                       raw.returncode,
                       raw.stdout,
                       raw.stderr,
