@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import stat
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -521,19 +522,91 @@ def test_sarif_file_rejects_non_regular_files_and_preserves_them(
         encoding="utf-8",
     )
 
-    fifo = tmp_path / "out.fifo"
-    os.mkfifo(fifo)
-    fifo_link = tmp_path / "link.fifo"
-    fifo_link.symlink_to(fifo)
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "out.fifo"
+        os.mkfifo(fifo)
+        fifo_link = tmp_path / "link.fifo"
+        fifo_link.symlink_to(fifo)
 
-    sock_path = tmp_path / "out.sock"
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        sock.bind("../out.sock")
-        non_regular: list[Path] = [fifo, fifo_link, sock_path]
-        if Path("/dev/null").exists():
-            non_regular.append(Path("/dev/null"))
-        for target in non_regular:
+        sock_path = tmp_path / "out.sock"
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind("../out.sock")
+            non_regular: list[Path] = [fifo, fifo_link, sock_path]
+            if Path("/dev/null").exists():
+                non_regular.append(Path("/dev/null"))
+            for target in non_regular:
+                assert (
+                    main(
+                        [
+                            "check",
+                            "--base",
+                            base,
+                            "--head",
+                            base,
+                            "--criteria",
+                            str(criteria),
+                            "--run-commands",
+                            "--sarif-file",
+                            str(target),
+                            "--lang",
+                            "en",
+                        ]
+                    )
+                    == 2
+                ), target
+                capsys.readouterr()
+            assert not counter.exists()
+            assert stat.S_ISFIFO(fifo.lstat().st_mode)
+            assert fifo_link.is_symlink()
+            assert stat.S_ISSOCK(sock_path.lstat().st_mode)
+        finally:
+            sock.close()
+
+        # write_atomic を直接 FIFO に呼んだ場合も、一時ファイルを残さず拒否して FIFO を保つ。
+        with pytest.raises(VerificationError):
+            write_atomic(fifo, "{}\n")
+        assert stat.S_ISFIFO(fifo.lstat().st_mode)
+        assert not list(tmp_path.glob(".acv-*.tmp"))
+
+        # コマンド実行中に --sarif-file の位置へ FIFO が作られた場合も置き換えない。
+        race_target = tmp_path / "race.sarif"
+        race_criteria = tmp_path / "race.toml"
+        race_script = f"import os; os.mkfifo({str(race_target)!r})"
+        race_criteria.write_text(
+            f'[[criteria]]\nid = "mk"\ndescription = "mkfifo"\nkind = "command"\n'
+            f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(race_script)}]\n',
+            encoding="utf-8",
+        )
+        assert (
+            main(
+                [
+                    "check",
+                    "--base",
+                    base,
+                    "--head",
+                    base,
+                    "--criteria",
+                    str(race_criteria),
+                    "--run-commands",
+                    "--sarif-file",
+                    str(race_target),
+                    "--lang",
+                    "en",
+                ]
+            )
+            == 2
+        )
+        capsys.readouterr()
+        assert stat.S_ISFIFO(race_target.lstat().st_mode)
+        assert not list(tmp_path.glob(".acv-*.tmp"))
+    else:
+        # Windows には mkfifo がないため、ディレクトリ・ディレクトリへのリンク・NUL デバイスで検証する。
+        out_dir = tmp_path / "out.dir"
+        out_dir.mkdir()
+        dir_link = tmp_path / "link.dir"
+        dir_link.symlink_to(out_dir, target_is_directory=True)
+        for target in (out_dir, dir_link, Path("NUL")):
             assert (
                 main(
                     [
@@ -555,49 +628,11 @@ def test_sarif_file_rejects_non_regular_files_and_preserves_them(
             ), target
             capsys.readouterr()
         assert not counter.exists()
-        assert stat.S_ISFIFO(fifo.lstat().st_mode)
-        assert fifo_link.is_symlink()
-        assert stat.S_ISSOCK(sock_path.lstat().st_mode)
-    finally:
-        sock.close()
-
-    # write_atomic を直接 FIFO に呼んだ場合も、一時ファイルを残さず拒否して FIFO を保つ。
-    with pytest.raises(VerificationError):
-        write_atomic(fifo, "{}\n")
-    assert stat.S_ISFIFO(fifo.lstat().st_mode)
-    assert not list(tmp_path.glob(".acv-*.tmp"))
-
-    # コマンド実行中に --sarif-file の位置へ FIFO が作られた場合も置き換えない。
-    race_target = tmp_path / "race.sarif"
-    race_criteria = tmp_path / "race.toml"
-    race_script = f"import os; os.mkfifo({str(race_target)!r})"
-    race_criteria.write_text(
-        f'[[criteria]]\nid = "mk"\ndescription = "mkfifo"\nkind = "command"\n'
-        f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(race_script)}]\n',
-        encoding="utf-8",
-    )
-    assert (
-        main(
-            [
-                "check",
-                "--base",
-                base,
-                "--head",
-                base,
-                "--criteria",
-                str(race_criteria),
-                "--run-commands",
-                "--sarif-file",
-                str(race_target),
-                "--lang",
-                "en",
-            ]
-        )
-        == 2
-    )
-    capsys.readouterr()
-    assert stat.S_ISFIFO(race_target.lstat().st_mode)
-    assert not list(tmp_path.glob(".acv-*.tmp"))
+        assert out_dir.is_dir()
+        assert dir_link.is_symlink()
+        with pytest.raises(VerificationError):
+            write_atomic(out_dir, "{}\n")
+        assert not list(tmp_path.glob(".acv-*.tmp"))
 
     # 通常ファイルへのシンボリックリンクは従来どおりリンクだけを置換し、参照先は保つ。
     real_target = tmp_path / "real.sarif"
@@ -643,7 +678,13 @@ def test_sarif_file_unwritable_parent_fails_before_running_commands(
 
     readonly = tmp_path / "readonly"
     readonly.mkdir()
-    readonly.chmod(0o555)
+    icacls = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe")
+    if sys.platform == "win32":
+        subprocess.run(
+            [icacls, str(readonly), "/deny", "*S-1-1-0:(W)"], check=True, capture_output=True
+        )
+    else:
+        readonly.chmod(0o555)
     try:
         code = main(
             [
@@ -668,7 +709,12 @@ def test_sarif_file_unwritable_parent_fails_before_running_commands(
         assert not counter.exists()
         assert list(readonly.iterdir()) == []
     finally:
-        readonly.chmod(0o755)
+        if sys.platform == "win32":
+            subprocess.run(
+                [icacls, str(readonly), "/remove:d", "*S-1-1-0"], check=False, capture_output=True
+            )
+        else:
+            readonly.chmod(0o755)
 
 
 def test_sarif_file_keeps_actions_command_markers_unescaped_when_in_actions(

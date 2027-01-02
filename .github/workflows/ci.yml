@@ -1,33 +1,364 @@
-# PR 時の検証（development-hub テンプレート v1 の actions-python を基に、.local-ci.yml の段階に合わせた）。
-# 公開リポジトリの標準ランナーは無料。非公開にした場合は無料枠を消費するので見直す。
+# PR と main への push の検証。公開リポジトリの標準ランナーは無料。非公開にする場合は見直す。
 name: ci
+
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # main の検査は、続けてマージしても途中で止めない。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Windows の既定の pwsh は、複数行の step で途中のコマンドが失敗しても止まらない。
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  check:
+  static:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.12'
+          fetch-depth: 0 # acv 自己検査の merge-base 解決のため。
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.12"
+          enable-cache: true
       - name: setup
         run: uv sync --locked --dev
-      - name: static（ruff）
+      - name: ruff
         run: |
           uv run --locked ruff check .
           uv run --locked ruff format --check .
-      - name: static（mypy）
-        run: uv run --locked mypy
-      - name: static（秘密情報の検査）
-        run: uv run --locked python scripts/scan_secrets.py
+      - name: mypy
+        run: |
+          uv run --locked mypy --strict src
+          uv run --locked mypy --strict --platform win32 src
+          uv run --locked mypy --strict scripts/measure_precision.py scripts/check_package.py
+      - name: 秘密情報の検査
+        run: uv run --locked python scripts/scan_secrets.py .
+      - name: wheel と sdist の中身と隔離インストール検証
+        run: |
+          pkg_dir="$RUNNER_TEMP/package"
+          rm -rf "$pkg_dir" "$RUNNER_TEMP/venv-whl" "$RUNNER_TEMP/venv-sdist"
+          uv build --out-dir "$pkg_dir"
+          uv run --locked python scripts/check_package.py "$pkg_dir"
+          uv venv "$RUNNER_TEMP/venv-whl"
+          uv pip install --python "$RUNNER_TEMP/venv-whl/bin/python" --no-deps "$pkg_dir"/*.whl
+          "$RUNNER_TEMP/venv-whl/bin/acv" --version
+          "$RUNNER_TEMP/venv-whl/bin/acv" check --base HEAD --head HEAD --lang en
+          uv venv "$RUNNER_TEMP/venv-sdist"
+          uv pip install --python "$RUNNER_TEMP/venv-sdist/bin/python" --no-deps "$pkg_dir"/*.tar.gz
+          "$RUNNER_TEMP/venv-sdist/bin/acv" --version
+          "$RUNNER_TEMP/venv-sdist/bin/acv" check --base HEAD --head HEAD --lang en
+      - name: actionlint
+        env:
+          VERSION: "1.7.12"
+          SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+      - name: テストの弱体化の自己検査（acv）
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          BASE="origin/${BASE_REF}"
+          if ! git rev-parse --quiet --verify --end-of-options "${BASE}^{commit}" >/dev/null 2>&1; then
+            BASE="$BASE_SHA"
+          fi
+          uv run --locked acv check --base "$BASE" --head HEAD --merge-base --lang en
+
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - name: setup
+        run: uv sync --locked --dev
+      - name: Windows で Git Bash を PATH の先頭へ配置（WSL bash.exe 回避）
+        if: runner.os == 'Windows'
+        run: |
+          bash_dir="$(cygpath -w "$(dirname "$BASH")")"
+          echo "Git Bash dir: $bash_dir"
+          echo "$bash_dir" >> "$GITHUB_PATH"
       - name: unit
-        run: uv run --locked pytest --ignore=tests/api
+        env:
+          PYTHONUTF8: "1"
+        run: uv run --locked pytest --ignore=tests/api -ra
       - name: api
-        run: uv run --locked pytest tests/api --no-cov
+        env:
+          PYTHONUTF8: "1"
+        run: uv run --locked pytest tests/api --no-cov -ra
+      - name: Windows B12 実機検証（ルート・サブディレクトリ・.cmd 迂回を含め偽 git を起動しないこと）
+        if: runner.os == 'Windows'
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          uv run --locked python - <<'PY'
+          import os, shutil, socket, subprocess, sys, tempfile
+          from pathlib import Path
+
+          prev = Path.cwd()
+          with tempfile.TemporaryDirectory(prefix="acv-b12-") as tmp:
+              repo = Path(tmp) / "repo"
+              repo.mkdir()
+              subprocess.run(["git", "init", "-q", str(repo)], check=True)
+              (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+              (repo / "tests").mkdir()
+              (repo / "tests" / "test_a.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+              subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+              subprocess.run(
+                  [
+                      "git", "-C", str(repo),
+                      "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                      "-c", "commit.gpgsign=false", "commit", "-qm", "init",
+                  ],
+                  check=True,
+              )
+              # 検査対象リポジトリ直下に独立動作する実行ファイル（hostname.exe のコピー）を git.exe として置く。
+              hostname_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
+              shutil.copyfile(hostname_exe, repo / "git.exe")
+
+              # リポジトリ外のディレクトリに git.cmd だけを置き、.cmd ラッパーを選ばないこと（P2-2）も検証する。
+              cmd_marker = Path(tmp) / "cmd_pwned.txt"
+              cmd_only_bin = Path(tmp) / "cmd_only_bin"
+              cmd_only_bin.mkdir()
+              (cmd_only_bin / "git.cmd").write_text(
+                  f'@echo off\r\necho pwned > "{cmd_marker}"\r\nexit /b 99\r\n',
+                  encoding="utf-8",
+              )
+
+              # 1) ルート実行: CWD が repo のとき、素の ["git"] は repo/git.exe を起動する。
+              os.chdir(repo)
+              try:
+                  raw = subprocess.run(["git"], capture_output=True, text=True, check=False)
+                  assert raw.returncode == 0 and raw.stdout.strip().lower() == socket.gethostname().lower(), (
+                      raw.returncode,
+                      raw.stdout,
+                      raw.stderr,
+                  )
+
+                  # acv は CWD が repo で PATH に .・repo・git.cmd 専用ディレクトリがあっても本物の git.exe を使う。
+                  (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+                  env = {**os.environ, "PATH": f".;{repo};{cmd_only_bin};{os.environ.get('PATH', '')}"}
+                  for extra in (["--head", "HEAD"], []):
+                      proc = subprocess.run(
+                          [
+                              sys.executable, "-m", "agent_change_verifier",
+                              "check", "--base", "HEAD", *extra, "--lang", "en",
+                          ],
+                          cwd=repo,
+                          env=env,
+                          capture_output=True,
+                          text=True,
+                          check=False,
+                      )
+                      assert proc.returncode == 0, (extra, proc.returncode, proc.stdout, proc.stderr)
+                      assert "Result: PASSED" in proc.stdout, (extra, proc.stdout)
+                  assert not cmd_marker.exists()
+
+                  # 2) サブディレクトリ実行（P1-1）: packages/a で実行し、node_modules/.bin/git.exe を PATH 先頭へ置く。
+                  sub = repo / "packages" / "a"
+                  sub.mkdir(parents=True)
+                  node_bin = repo / "node_modules" / ".bin"
+                  node_bin.mkdir(parents=True)
+                  shutil.copyfile(hostname_exe, node_bin / "git.exe")
+
+                  sub_env = {
+                      **os.environ,
+                      "PATH": f".;{node_bin};{cmd_only_bin};{os.environ.get('PATH', '')}",
+                  }
+                  os.chdir(sub)
+                  # Windows の CreateProcessW は親の PATH でコマンドを探すため、sub_env を継承した子プロセスで乗っ取りを再現する。
+                  raw_sub = subprocess.run(
+                      [
+                          sys.executable,
+                          "-c",
+                          "import subprocess, sys; r = subprocess.run(['git'], capture_output=True, text=True); "
+                          "sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)",
+                      ],
+                      cwd=sub,
+                      env=sub_env,
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert raw_sub.returncode == 0 and raw_sub.stdout.strip().lower() == socket.gethostname().lower(), (
+                      raw_sub.returncode,
+                      raw_sub.stdout,
+                      raw_sub.stderr,
+                  )
+
+                  # テストを削除した状態でサブディレクトリから検査すると、偽 git.exe を避け FAILED（rc=1）を返す。
+                  (repo / "tests" / "test_a.py").unlink()
+                  sub_proc = subprocess.run(
+                      [
+                          sys.executable, "-m", "agent_change_verifier",
+                          "check", "--base", "HEAD", "--lang", "en",
+                      ],
+                      cwd=sub,
+                      env=sub_env,
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert sub_proc.returncode == 1, (sub_proc.returncode, sub_proc.stdout, sub_proc.stderr)
+                  assert "Result: FAILED" in sub_proc.stdout, sub_proc.stdout
+                  assert "TEST_FILE_DELETED" in sub_proc.stdout, sub_proc.stdout
+                  assert not cmd_marker.exists()
+              finally:
+                  os.chdir(prev)
+          PY
+
+  # 実際のランナーで複合 Action（action.yml）を動かす。確認用の Python は最後に用意する。
+  action-smoke:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: スモーク用のコミットを作成
+        id: prepare
+        run: |
+          mkdir -p reports smoke_tests
+          cat > smoke_tests/test_smoke_fixture.py <<'EOF'
+          def test_smoke():
+              assert 1 == 1
+          EOF
+          git add smoke_tests/test_smoke_fixture.py
+          git -c user.name=Smoke -c user.email=smoke@example.com -c commit.gpgsign=false commit -qm "smoke base"
+          base="$(git rev-parse HEAD)"
+
+          printf 'ok\n' > smoke_tests/notes.txt
+          git add smoke_tests/notes.txt
+          git -c user.name=Smoke -c user.email=smoke@example.com -c commit.gpgsign=false commit -qm "smoke good"
+          good="$(git rev-parse HEAD)"
+
+          git rm -q smoke_tests/test_smoke_fixture.py
+          git -c user.name=Smoke -c user.email=smoke@example.com -c commit.gpgsign=false commit -qm "smoke bad"
+          bad="$(git rev-parse HEAD)"
+
+          printf 'base=%s\ngood=%s\nbad=%s\n' "$base" "$good" "$bad" >> "$GITHUB_OUTPUT"
+      - id: good
+        uses: ./
+        with:
+          base: ${{ steps.prepare.outputs.base }}
+          head: ${{ steps.prepare.outputs.good }}
+          sarif-file: reports/good smoke.sarif
+      - id: bad_ja
+        uses: ./
+        with:
+          base: ${{ steps.prepare.outputs.base }}
+          head: ${{ steps.prepare.outputs.bad }}
+          lang: ja
+          fail-on-findings: "false"
+      - id: bad_fail
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ steps.prepare.outputs.base }}
+          head: ${{ steps.prepare.outputs.bad }}
+          format: json
+      - id: invalid
+        continue-on-error: true
+        uses: ./
+        with:
+          base: nonexistent-ref-for-smoke
+          head: ${{ steps.prepare.outputs.good }}
+          fail-on-findings: "false"
+          sarif-file: reports/error.sarif
+      # 確認用の Python は Action の後に用意し、Action 単独で動作することを確かめる。
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: 出力と SARIF の確認
+        env:
+          GOOD: ${{ steps.good.outcome }} ${{ toJSON(steps.good.outputs) }}
+          BAD_JA: ${{ steps.bad_ja.outcome }} ${{ toJSON(steps.bad_ja.outputs) }}
+          BAD_FAIL: ${{ steps.bad_fail.outcome }} ${{ toJSON(steps.bad_fail.outputs) }}
+          INVALID: ${{ steps.invalid.outcome }} ${{ toJSON(steps.invalid.outputs) }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+
+          def parse(name):
+              outcome, raw = os.environ[name].split(" ", 1)
+              return outcome, json.loads(raw)
+
+          good_outcome, good_out = parse("GOOD")
+          assert good_outcome == "success", (good_outcome, good_out)
+          assert good_out.get("exit-code") == "0", good_out
+          assert good_out.get("sarif-path") == "reports/good smoke.sarif", good_out
+
+          bad_ja_outcome, bad_ja_out = parse("BAD_JA")
+          assert bad_ja_outcome == "success", (bad_ja_outcome, bad_ja_out)
+          assert bad_ja_out.get("exit-code") == "1", bad_ja_out
+          bad_ja_sarif = pathlib.Path(bad_ja_out["sarif-path"])
+          assert bad_ja_sarif.is_file(), bad_ja_out
+
+          bad_fail_outcome, bad_fail_out = parse("BAD_FAIL")
+          assert bad_fail_outcome == "failure", (bad_fail_outcome, bad_fail_out)
+          assert bad_fail_out.get("exit-code") == "1", bad_fail_out
+          assert pathlib.Path(bad_fail_out["sarif-path"]).is_file(), bad_fail_out
+
+          invalid_outcome, invalid_out = parse("INVALID")
+          assert invalid_outcome == "failure", (invalid_outcome, invalid_out)
+          assert invalid_out.get("exit-code") == "2", invalid_out
+          assert invalid_out.get("sarif-path", "") == "", invalid_out
+          assert not pathlib.Path("reports/error.sarif").exists()
+
+          good_doc = json.loads(pathlib.Path("reports/good smoke.sarif").read_text(encoding="ascii"))
+          bad_doc = json.loads(bad_ja_sarif.read_text(encoding="ascii"))
+          assert good_doc["version"] == bad_doc["version"] == "2.1.0"
+          assert good_doc["runs"][0]["results"] == []
+          assert bad_doc["runs"][0]["language"] == "ja"
+          rule_ids = {item["ruleId"] for item in bad_doc["runs"][0]["results"]}
+          assert "TEST_FILE_DELETED" in rule_ids, rule_ids
+          PY
+
+  # ブランチ保護で必須にする検査は、これ1つでよい。matrix を変えても名前が変わらない。
+  ci-pass:
+    needs: [static, test, action-smoke]
+    if: always() # 省くと、前のジョブが失敗したときにスキップされ、必須の検査を通過してしまう。
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: すべてのジョブが成功したことの確認
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "static, test, action-smoke: $RESULTS"
+          test "$RESULTS" = "success success success"

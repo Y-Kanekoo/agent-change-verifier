@@ -5,6 +5,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -847,6 +848,13 @@ def test_github_actions_log_command_neutralization(
             b"b\n::error::x.py": b"y = 1  # " + b"noqa\n",
         },
     )
+    # Windows の NTFS は改行や「:」を含むファイル名を一時ディレクトリへ書き出せないため、
+    # --run-commands の検証だけディスクに展開可能なコミットを使い、特殊ファイル名は全出力形式で検証する。
+    head_for_cmd = (
+        commit_raw_files(repo, {b"a.py": b"x = 1  # " + b"noqa ##[error]fake\n"})
+        if sys.platform == "win32"
+        else head
+    )
     criteria = tmp_path / "c.toml"
     criteria.write_text(
         "[[criteria]]\n"
@@ -858,10 +866,25 @@ def test_github_actions_log_command_neutralization(
         encoding="utf-8",
     )
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    args = ["check", "--base", base, "--head", head, "--run-commands", "--criteria", str(criteria)]
+    args = [
+        "check",
+        "--base",
+        base,
+        "--head",
+        head_for_cmd,
+        "--run-commands",
+        "--criteria",
+        str(criteria),
+    ]
     assert main(args) == 0
     captured = capsys.readouterr()
     for text in (captured.out, captured.err):
+        assert "##[" not in text
+        assert not [line for line in text.splitlines() if line.lstrip().startswith("::")]
+
+    assert main(["check", "--base", base, "--head", head]) == 0
+    text_out = capsys.readouterr()
+    for text in (text_out.out, text_out.err):
         assert "##[" not in text
         assert not [line for line in text.splitlines() if line.lstrip().startswith("::")]
 
@@ -921,10 +944,19 @@ def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
     git_run(repo, "switch", "-q", "topic")
 
     # 1. 実プロセスで fd 1 を閉じた実行（>&-）: 合格は 0、不合格は 1（2 にならない）
+    bash = shutil.which("bash") or "bash"
+    if sys.platform == "win32":
+        for candidate in (
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+        ):
+            if candidate.is_file():
+                bash = str(candidate)
+                break
     py = json.dumps(sys.executable)
     ok_proc = subprocess.run(
         [
-            "bash",
+            bash,
             "-c",
             f"{py} -m agent_change_verifier check --base {base} --head {good_head} >&-",
         ],
@@ -937,7 +969,7 @@ def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
 
     fail_proc = subprocess.run(
         [
-            "bash",
+            bash,
             "-c",
             f"{py} -m agent_change_verifier check --base {base} --head {bad_head} >&-",
         ],
@@ -951,7 +983,7 @@ def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
     # 2. fd 2 を閉じた実行（2>&-）: stderr 向けの案内が stdout へ漏れ出ない
     no_err_proc = subprocess.run(
         [
-            "bash",
+            bash,
             "-c",
             f"{py} -m agent_change_verifier check --base main --head {good_head} --lang en 2>&-",
         ],

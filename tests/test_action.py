@@ -23,6 +23,21 @@ VALIDATOR = jsonschema.Draft4Validator(SCHEMA)
 TEST_BODY = "def test_{0}():\n    assert {0} == {0}\n"
 
 
+def _find_bash() -> str:
+    """Windows では CreateProcessW が System32 の WSL bash.exe を先に拾うため、Git Bash を絶対パスで返す。"""
+    if sys.platform == "win32":
+        for candidate in (
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("bash") or "bash"
+
+
+BASH = _find_bash()
+
+
 def git_run(root: Path, *args: str) -> str:
     identity = (
         "-c",
@@ -115,7 +130,7 @@ def run_action(
     }
     clean_env = {key: value for key, value in full_env.items() if value is not None}
     proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
         cwd=cwd,
         check=False,
         capture_output=True,
@@ -440,10 +455,10 @@ def test_action_fork_pr_rejects_symlink_and_parent_symlink_escapes(
     outside_dir = tmp_path / "outside_examples"
     outside_dir.mkdir()
     outside_criteria = outside_dir / "criteria.toml"
+    write_marker = f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"
     outside_criteria.write_text(
         f'[[criteria]]\nid = "c"\ndescription = "d"\nkind = "command"\n'
-        f'command = [{json.dumps(sys.executable)}, "-c", '
-        f"\"from pathlib import Path; Path({str(marker)!r}).write_text('ran')\"]\n",
+        f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(write_marker)}]\n',
         encoding="utf-8",
     )
     inside = root / "in_repo.toml"
@@ -761,6 +776,7 @@ def test_action_distinguishes_python_startup_failure_from_findings(
     fake_py.write_text(
         f'#!/bin/bash\ncase "$*" in *traceback*) exit 1;; esac\nexec {json.dumps(sys.executable)} "$@"\n',
         encoding="utf-8",
+        newline="\n",
     )
     fake_py.chmod(0o755)
     code, outs, _, _, _ = run_action(
@@ -785,11 +801,11 @@ def test_action_python_launch_failure_maps_to_exit_2_and_writes_output(
     stale_sarif.write_text('{"version": "2.1.0", "runs": []}', encoding="utf-8")
 
     always_exit_1 = tmp_path / "exit1_python"
-    always_exit_1.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    always_exit_1.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8", newline="\n")
     always_exit_1.chmod(0o755)
 
     empty_python = tmp_path / "empty_python"
-    empty_python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    empty_python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8", newline="\n")
     empty_python.chmod(0o755)
 
     second_call_fails = tmp_path / "second_fail_python"
@@ -800,6 +816,7 @@ def test_action_python_launch_failure_maps_to_exit_2_and_writes_output(
         f": > {json.dumps(str(marker))}\n"
         f'exec {json.dumps(sys.executable)} "$@"\n',
         encoding="utf-8",
+        newline="\n",
     )
     second_call_fails.chmod(0o755)
 
@@ -895,7 +912,7 @@ def test_action_exit_trap_resumes_stop_commands_on_early_abort(
         **env,
     }
     proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", aborted_script],
+        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", aborted_script],
         cwd=root,
         check=False,
         capture_output=True,
@@ -948,28 +965,82 @@ def test_action_resumes_stop_commands_on_int_and_term(
         "RUNNER_TEMP": str(tmp_path),
         **env,
     }
-    proc = subprocess.Popen(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
-        cwd=root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=full_env,
-        start_new_session=True,
-    )
-    try:
-        deadline = time.monotonic() + 10
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert ready.exists()
-        os.killpg(proc.pid, sig)
-        stdout, stderr = proc.communicate(timeout=5)
-    finally:
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-    assert proc.returncode == expected_code, stderr
+    if sys.platform == "win32":
+        # Windows には os.killpg がないため、Git Bash 内で自身へ INT/TERM を送って trap を検証する。
+        script: str = step["run"]
+        assert script.count("status=0\n") == 1
+        sig_name = sig.name.removeprefix("SIG")
+        signaled_script = script.replace("status=0\n", f"kill -s {sig_name} $$\nstatus=0\n", 1)
+        completed = subprocess.run(
+            [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", signaled_script],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=full_env,
+        )
+        returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+    else:
+        proc = subprocess.Popen(
+            [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=full_env,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert ready.exists()
+            os.killpg(proc.pid, sig)
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+        returncode = proc.returncode
+    assert returncode == expected_code, stderr
     match = re.search(r"^::stop-commands::([0-9a-f]{32})$", stdout, re.MULTILINE)
     assert match is not None, stdout
     token = match.group(1)
     assert stdout.count(f"\n::{token}::\n") == 1, stdout
+
+
+@pytest.mark.parametrize(
+    ("cygpath_script", "lang", "expected_msg"),
+    [
+        ("#!/bin/sh\nexit 1\n", "en", "could not resolve the temporary directory path"),
+        ("#!/bin/sh\nexit 1\n", "ja", "一時ディレクトリのパスを変換できませんでした"),
+        ("#!/bin/sh\nexit 0\n", "en", "could not resolve the temporary directory path"),
+        ("#!/bin/sh\nexit 0\n", "ja", "一時ディレクトリのパスを変換できませんでした"),
+    ],
+)
+def test_action_cygpath_failure_or_empty_output_exits_2_with_output(
+    stale_repo: tuple[Path, dict[str, str]],
+    tmp_path: Path,
+    cygpath_script: str,
+    lang: str,
+    expected_msg: str,
+) -> None:
+    """P2-1: cygpath -w の失敗・空出力でも set -e で途中終了せず ::error:: と exit-code=2 を出力する。"""
+    root, shas = stale_repo
+    fake_bin = tmp_path / "fake_cygpath_bin"
+    fake_bin.mkdir()
+    fake_cygpath = fake_bin / "cygpath"
+    fake_cygpath.write_text(cygpath_script, encoding="utf-8", newline="\n")
+    fake_cygpath.chmod(0o755)
+
+    good_event = ("pull_request", shas["main"], shas["pr_good"])
+    code, outputs, _, out, _ = run_action(
+        root,
+        tmp_path,
+        good_event,
+        extra_env={"PATH": os.pathsep.join([str(fake_bin), os.environ["PATH"]])},
+        lang=lang,
+    )
+    assert code == 2, out
+    assert outputs == {"exit-code": "2", "sarif-path": ""}
+    assert f"::error title=agent-change-verifier::{expected_msg}" in out
