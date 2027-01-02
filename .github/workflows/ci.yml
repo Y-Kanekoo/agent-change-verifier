@@ -126,6 +126,7 @@ jobs:
           import os, shutil, subprocess, sys, tempfile
           from pathlib import Path
 
+          prev = Path.cwd()
           with tempfile.TemporaryDirectory(prefix="acv-b12-") as tmp:
               repo = Path(tmp) / "repo"
               repo.mkdir()
@@ -140,32 +141,39 @@ jobs:
                   ],
                   check=True,
               )
-              # 検査対象リポジトリ直下に本物の実行可能ファイルを git.exe として置く。
-              shutil.copyfile(sys.executable, repo / "git.exe")
+              # 検査対象リポジトリ直下に独立動作する本物の実行ファイル（whoami.exe のコピー）を git.exe として置く。
+              whoami = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "whoami.exe"
+              shutil.copyfile(whoami, repo / "git.exe")
 
-              # 素の ["git", "--version"] を repo を cwd として呼ぶと、Windows では偽 git.exe が起動する。
-              raw = subprocess.run(
-                  ["git", "--version"], cwd=repo, capture_output=True, text=True, check=False
-              )
-              assert "Python" in (raw.stdout + raw.stderr), (raw.returncode, raw.stdout, raw.stderr)
-
-              # acv は PATH に . や repo が含まれていても偽 git.exe を起動せず、正常に検査を終える。
-              (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
-              env = {**os.environ, "PATH": f".;{repo};{os.environ.get('PATH', '')}"}
-              for extra in (["--head", "HEAD"], []):
-                  proc = subprocess.run(
-                      [
-                          sys.executable, "-m", "agent_change_verifier",
-                          "check", "--base", "HEAD", *extra, "--lang", "en",
-                      ],
-                      cwd=repo,
-                      env=env,
-                      capture_output=True,
-                      text=True,
-                      check=False,
+              # 呼び出し元プロセスの CWD が repo のとき、素の ["git", "/?"] は Windows では repo/git.exe を起動する。
+              os.chdir(repo)
+              try:
+                  raw = subprocess.run(["git", "/?"], capture_output=True, text=True, check=False)
+                  assert "WHOAMI" in (raw.stdout + raw.stderr).upper(), (
+                      raw.returncode,
+                      raw.stdout,
+                      raw.stderr,
                   )
-                  assert proc.returncode == 0, (extra, proc.returncode, proc.stdout, proc.stderr)
-                  assert "Result: PASSED" in proc.stdout, (extra, proc.stdout)
+
+                  # acv は CWD が repo で PATH に . や repo が含まれていても偽 git.exe を起動せず正常終了する。
+                  (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+                  env = {**os.environ, "PATH": f".;{repo};{os.environ.get('PATH', '')}"}
+                  for extra in (["--head", "HEAD"], []):
+                      proc = subprocess.run(
+                          [
+                              sys.executable, "-m", "agent_change_verifier",
+                              "check", "--base", "HEAD", *extra, "--lang", "en",
+                          ],
+                          cwd=repo,
+                          env=env,
+                          capture_output=True,
+                          text=True,
+                          check=False,
+                      )
+                      assert proc.returncode == 0, (extra, proc.returncode, proc.stdout, proc.stderr)
+                      assert "Result: PASSED" in proc.stdout, (extra, proc.stdout)
+              finally:
+                  os.chdir(prev)
           PY
 
   # 実際のランナーで複合 Action（action.yml）を動かす。確認用の Python は最後に用意する。
