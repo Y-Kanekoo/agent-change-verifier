@@ -117,12 +117,28 @@ def is_device_name(name: str) -> bool:
     return any(stem.upper() in DEVICE_NAMES for stem in stems)
 
 
+DEFAULT_SYSTEM_ROOT = PureWindowsPath(r"C:\Windows")
+
+
+def _is_valid_system_root(raw_root: str) -> bool:
+    """UNC パスや前後空白・相対パスを拒否し、ドライブ文字付きの絶対パスだけを許可する。"""
+    if not raw_root or raw_root != raw_root.strip() or raw_root.startswith(("\\\\", "//")):
+        return False
+    root = PureWindowsPath(raw_root)
+    return (
+        root.is_absolute()
+        and len(root.drive) == 2
+        and root.drive[0].isascii()
+        and root.drive[0].isalpha()
+        and root.drive[1] == ":"
+        and ".." not in root.parts
+    )
+
+
 def _resolve_taskkill_executable() -> str:
     """Windows の taskkill.exe の絶対パスを返す（作業ディレクトリからの偽バイナリ起動を防ぐ）。"""
     raw_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or ""
-    root = PureWindowsPath(raw_root) if raw_root else PureWindowsPath(r"C:\Windows")
-    if not root.is_absolute():
-        root = PureWindowsPath(r"C:\Windows")
+    root = PureWindowsPath(raw_root) if _is_valid_system_root(raw_root) else DEFAULT_SYSTEM_ROOT
     return str(root / "System32" / "taskkill.exe")
 
 

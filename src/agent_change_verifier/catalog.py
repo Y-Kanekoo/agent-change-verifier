@@ -273,6 +273,10 @@ ERRORS: Final[dict[str, Text]] = {
         "Git command failed. Check the refs and repository.",
         "Git コマンドに失敗しました。参照とリポジトリを確認してください。",
     ),
+    "git_not_found": Text(
+        "No safe git executable was found in PATH. Ensure git is installed in an absolute PATH directory outside the current directory and repository.",
+        "PATH に安全な git 実行ファイルが見つかりません。カレントディレクトリと検査対象リポジトリを除く PATH の絶対ディレクトリに git が必要です。",
+    ),
     "shallow_hint": Text(SHALLOW_HINT_EN, SHALLOW_HINT_JA),
     "no_base": Text(
         "The base and the head have no common ancestor.",

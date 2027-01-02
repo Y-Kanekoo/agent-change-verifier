@@ -28,6 +28,16 @@ CI（`.github/workflows/ci.yml`）では、`ubuntu-latest`・`windows-latest` ×
 | --- | --- | --- | --- |
 | e2e | Playwright 設定がない（CLI ツールのための UI がない） | Web UI を追加したとき | 2027-01-02 |
 
+## Windows での OS 制約に伴うテスト調整
+
+テストへの `skip` / `xfail` は追加せず全件を実行しますが、以下の 3 箇所は Windows（NTFS / Win32 API）の制約により POSIX と完全には同一の条件を作れないため、同経路または代替対象で検証しています（POSIX 側では元の検証内容をすべて維持しています）。
+
+| テスト箇所 | Windows での調整内容 | 理由（OS 制約） |
+| --- | --- | --- |
+| `tests/test_merge_base.py` (`test_file_named_like_object_is_not_a_path`) | `SHA:パス` 形式の作業ツリーファイルを作成せず、比較処理のみを実行 | NTFS はファイル名に `:` を配置できない |
+| `tests/test_sarif.py` (`test_sarif_file_rejects_non_regular_files_and_preserves_them`) | FIFO・UNIX ドメインソケットの代わりにディレクトリ・ディレクトリリンク・`NUL` デバイスで通常ファイル以外の拒否を検証し、コマンド実行中の FIFO 作成競合テストは POSIX のみで実施 | Windows には `os.mkfifo` がない |
+| `tests/test_repository.py` (`test_repository_path_that_is_not_utf8`) | 非 UTF-8 バイト列パスの代わりに、非 ASCII の UTF-8 日本語パス（`C:/acv-日本語`）で同一経路を検証 | Windows の `os.fsdecode` は厳格な UTF-8 のみを扱う |
+
 ## 弱体化の確認（レビュー時）
 
 - [ ] `acv check --base origin/main --head HEAD --merge-base` が合格（テスト削除・件数減少・skip追加・閾値引き下げなし）

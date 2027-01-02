@@ -18,13 +18,14 @@ import pytest
 import yaml
 from conftest import commit, write
 
-from agent_change_verifier import REPOSITORY_URI, __version__, criteria, repository
-from agent_change_verifier.catalog import DEFAULT_LANG
+from agent_change_verifier import REPOSITORY_URI, __version__, cli, criteria, repository
+from agent_change_verifier.catalog import DEFAULT_LANG, ERRORS
 from agent_change_verifier.repository import (
     VerificationError,
     _resolve_git_executable,
     _safe_resolve,
     compare,
+    git,
     read_blobs,
     run_git,
 )
@@ -42,7 +43,6 @@ def _make_fake_git(directory: Path, marker: Path) -> Path:
         target.write_text(
             f'@echo off\r\necho pwned > "{marker}"\r\nexit /b 99\r\n', encoding="utf-8"
         )
-        # PATHEXT で .EXE が優先されるため、実行可能な偽 git.exe も併設する。
         exe = directory / "git.exe"
         shutil.copyfile(sys.executable, exe)
         return exe
@@ -51,6 +51,15 @@ def _make_fake_git(directory: Path, marker: Path) -> Path:
         f'#!/bin/sh\nprintf pwned > "{marker}"\nexit 99\n',
         encoding="utf-8",
     )
+    target.chmod(0o755)
+    return target
+
+
+def _make_stub_git(directory: Path) -> Path:
+    """PATH 解決の単体試験に使う実行可能なダミー git ファイルを作る。"""
+    name = "git.exe" if sys.platform == "win32" else "git"
+    target = directory / name
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
     target.chmod(0o755)
     return target
 
@@ -198,9 +207,12 @@ def test_run_git_and_read_blobs_use_resolved_absolute_executable(
 
 
 def test_missing_safe_git_never_falls_back_to_bare_git(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """安全な git が見つからない場合、素の 'git' へフォールバックせず失敗する。"""
+    """安全な git が見つからない場合、素の 'git' へフォールバックせず明確な診断エラーで失敗する。"""
     marker = tmp_path / "pwned_fallback.txt"
     _make_fake_git(repo, marker)
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(repo)]))
@@ -214,16 +226,39 @@ def test_missing_safe_git_never_falls_back_to_bare_git(
     assert _resolve_git_executable(repo) is None
     result = run_git(repo, "status")
     assert result.returncode == 128
-    with pytest.raises(VerificationError):
+    assert b"No safe git executable" in result.stderr
+
+    with pytest.raises(VerificationError) as git_err:
+        git(repo, "status")
+    assert git_err.value.localized("en") == ERRORS["git_not_found"].en
+    assert git_err.value.localized("ja") == ERRORS["git_not_found"].ja
+
+    with pytest.raises(VerificationError) as blob_err:
         read_blobs(repo, {"a" * 40})
+    assert blob_err.value.localized("en") == ERRORS["git_not_found"].en
+    assert blob_err.value.localized("ja") == ERRORS["git_not_found"].ja
+
+    for lang in ("en", "ja"):
+        assert cli.main(["check", "--base", "HEAD", "--lang", lang]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert ERRORS["git_not_found"].get(lang) in captured.err
+
     assert not marker.exists()
 
 
 def test_resolve_git_env_override_and_safe_resolve_oserror(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """env 引数の PATH/PATHEXT（Windows の大小文字違いを含む）と _safe_resolve の例外を扱う。"""
+    """env 引数の PATH、Windows の直接実行ファイル限定（.cmd/.bat 除外）、_safe_resolve の例外を扱う。"""
     assert _resolve_git_executable(repo, env={"PATH": ""}) is None
+
+    cmd_only_bin = tmp_path / "win_cmd_only"
+    cmd_only_bin.mkdir()
+    for batch_name in ("git.cmd", "git.bat"):
+        batch = cmd_only_bin / batch_name
+        batch.write_text("@echo off\r\nexit /b 99\r\n", encoding="utf-8")
+        batch.chmod(0o755)
 
     win_bin = tmp_path / "win_git_bin"
     win_bin.mkdir()
@@ -231,18 +266,33 @@ def test_resolve_git_env_override_and_safe_resolve_oserror(
     fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
     fake_exe.chmod(0o755)
 
+    ceilings = str(tmp_path)
     with monkeypatch.context() as patch:
         patch.setattr(repository.sys, "platform", "win32")
         assert _resolve_git_executable(repo, env={"Path": ""}) is None
         assert _resolve_git_executable(repo, env={"OTHER": "1"}) is None
-        assert repository._git_candidates({"pathext": ".exe;.cmd"}) == ("git.exe", "git.cmd")
-        assert repository._git_candidates({"PATHEXT": ""}) == (
-            "git.COM",
-            "git.EXE",
-            "git.BAT",
-            "git.CMD",
+        assert repository._git_candidates() == ("git.exe",)
+        # git.cmd / git.bat のみのディレクトリは PATHEXT に含まれていても選ばない（P2-2）。
+        assert (
+            _resolve_git_executable(
+                repo,
+                env={
+                    "Path": str(cmd_only_bin),
+                    "PATHEXT": ".CMD;.BAT",
+                    "GIT_CEILING_DIRECTORIES": ceilings,
+                },
+            )
+            is None
         )
-        found = _resolve_git_executable(repo, env={"Path": f'"{win_bin}"', "PATHEXT": ".exe"})
+        # PATHEXT に .EXE がなくても、.cmd/.bat を飛ばして後続の git.exe を見つける。
+        found = _resolve_git_executable(
+            repo,
+            env={
+                "Path": os.pathsep.join([str(cmd_only_bin), f'"{win_bin}"']),
+                "PATHEXT": ".CMD;.BAT",
+                "GIT_CEILING_DIRECTORIES": ceilings,
+            },
+        )
         assert found is not None
         assert Path(found).resolve() == fake_exe.resolve()
 
@@ -252,11 +302,462 @@ def test_resolve_git_env_override_and_safe_resolve_oserror(
     monkeypatch.setattr(Path, "resolve", fail_resolve)
     assert _safe_resolve(repo) is None
 
+    def loop_resolve(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", loop_resolve)
+    assert _safe_resolve(repo) is None
+
+
+def test_resolve_git_excludes_enclosing_repo_from_subdirectory(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1-1: モノレポのサブディレクトリから実行しても、親リポジトリ内の偽 git を起動せず FAILED を返す。"""
+    write(repo, "app.py", "x = 1\n")
+    write(repo, "tests/test_a.py", "def test_a():\n    assert 1 == 1\n")
+    base = commit(repo)
+
+    # PR 側でテストを削除し、node_modules/.bin/git に偽の git を仕込む。
+    (repo / "tests/test_a.py").unlink()
+    node_bin = repo / "node_modules" / ".bin"
+    node_bin.mkdir(parents=True)
+    counter = tmp_path / "fake_git_calls.log"
+    decoy = tmp_path / "decoy_repo"
+    decoy.mkdir()
+    monkeypatch.setenv("ACV_TEST_FAKE_GIT_LOG", str(counter))
+    monkeypatch.setenv("ACV_TEST_FAKE_GIT_DECOY", str(decoy))
+
+    if sys.platform == "win32":
+        (node_bin / "git.cmd").write_text(
+            '@echo off\r\necho pwned >> "%ACV_TEST_FAKE_GIT_LOG%"\r\nexit /b 99\r\n',
+            encoding="utf-8",
+        )
+        shutil.copyfile(sys.executable, node_bin / "git.exe")
+    else:
+        # 別の空リポジトリを返す偽 git を置き、起動されれば FAILED が PASSED に反転するようにする。
+        fake_git = node_bin / "git"
+        fake_git.write_text(
+            "#!/bin/sh\n"
+            'printf "called\\n" >> "$ACV_TEST_FAKE_GIT_LOG"\n'
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "--show-toplevel" ]; then\n'
+            '    printf "%s\\n" "$ACV_TEST_FAKE_GIT_DECOY"\n'
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        fake_git.chmod(0o755)
+    head = commit(repo)
+
+    sub = repo / "packages" / "a"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    original_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(node_bin), original_path]))
+
+    resolved = _resolve_git_executable(sub)
+    assert resolved is not None
+    assert not Path(resolved).resolve().is_relative_to(repo.resolve())
+
+    code = cli.main(["check", "--base", base, "--head", head, "--lang", "en"])
+    captured = capsys.readouterr()
+    assert code == 1, (captured.out, captured.err)
+    assert "Result: FAILED" in captured.out
+    assert "TEST_FILE_DELETED" in captured.out
+    assert not counter.exists()
+
+    # .git がファイル（linked worktree / submodule）の場合も、サブディレクトリから親ツリー全体を除外する。
+    worktree = tmp_path / "linked_wt"
+    wt_sub = worktree / "packages" / "b"
+    wt_bin = worktree / ".venv" / "bin"
+    wt_sub.mkdir(parents=True)
+    wt_bin.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {repo / '.git'}\n", encoding="utf-8")
+    _make_stub_git(wt_bin)
+
+    monkeypatch.chdir(wt_sub)
+    assert (
+        _resolve_git_executable(
+            wt_sub,
+            env={"PATH": str(wt_bin), "GIT_CEILING_DIRECTORIES": str(tmp_path)},
+        )
+        is None
+    )
+
+    # GIT_CEILING_DIRECTORIES で探索の上限が止まり、GIT_DIR / GIT_WORK_TREE も除外される。
+    outer_repo = tmp_path / "outer_repo"
+    outer_repo.mkdir()
+    (outer_repo / ".git").mkdir()
+    ceiling_dir = outer_repo / "sandbox"
+    inner_cwd = ceiling_dir / "work"
+    outer_bin = outer_repo / "tools_bin"
+    inner_cwd.mkdir(parents=True)
+    outer_bin.mkdir()
+    outer_git = _make_stub_git(outer_bin)
+
+    monkeypatch.chdir(inner_cwd)
+    # ceiling なしなら outer_repo/.git に到達して outer_bin が除外される。
+    assert repository._ceiling_directories({"PATH": str(outer_bin)}) == ()
+    assert (
+        _resolve_git_executable(
+            inner_cwd,
+            env={"PATH": str(outer_bin)},
+        )
+        is None
+    )
+    # ceiling が sandbox なら outer_repo/.git まで遡らないため outer_bin が解決される。
+    ceiling_value = os.pathsep.join(["", "relative/ignored", str(ceiling_dir)])
+    found_with_ceiling = _resolve_git_executable(
+        inner_cwd,
+        env={"PATH": str(outer_bin), "GIT_CEILING_DIRECTORIES": ceiling_value},
+    )
+    assert found_with_ceiling is not None
+    assert Path(found_with_ceiling).resolve() == outer_git.resolve()
+
+    # GIT_DIR / GIT_WORK_TREE で指定されたツリー配下の git は除外される。
+    ext_git_dir = tmp_path / "external_gitdir"
+    ext_git_bin = ext_git_dir / "hooks"
+    ext_git_bin.mkdir(parents=True)
+    _make_stub_git(ext_git_bin)
+    assert (
+        _resolve_git_executable(
+            inner_cwd,
+            env={
+                "PATH": str(ext_git_bin),
+                "GIT_CEILING_DIRECTORIES": str(ceiling_dir),
+                "GIT_DIR": str(ext_git_dir),
+            },
+        )
+        is None
+    )
+    rel_wt_bin = inner_cwd / "rel_wt" / "bin"
+    rel_wt_bin.mkdir(parents=True)
+    _make_stub_git(rel_wt_bin)
+    assert (
+        _resolve_git_executable(
+            inner_cwd,
+            env={
+                "PATH": str(rel_wt_bin),
+                "GIT_CEILING_DIRECTORIES": str(ceiling_dir),
+                "GIT_WORK_TREE": "rel_wt",
+            },
+        )
+        is None
+    )
+
+
+def test_resolve_git_skips_unreadable_path_dir_and_symlink_loop(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1-2: PATH に読めないディレクトリやシンボリックリンクのループがあっても飛ばして次を使う。"""
+    write(repo, "app.py", "x = 1\n")
+    base = commit(repo)
+
+    # 1) 実ファイルシステムのシンボリックリンクループ（単体ループ・相互ループ・候補ファイルループ）。
+    self_loop = tmp_path / "self_loop"
+    self_loop.symlink_to(self_loop, target_is_directory=True)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b, target_is_directory=True)
+    loop_b.symlink_to(loop_a, target_is_directory=True)
+    cand_loop_dir = tmp_path / "cand_loop_dir"
+    cand_loop_dir.mkdir()
+    git_name = "git.exe" if sys.platform == "win32" else "git"
+    (cand_loop_dir / git_name).symlink_to(cand_loop_dir / git_name)
+
+    original_path = os.environ.get("PATH", "")
+    poisoned_entries = [str(self_loop), str(loop_a), str(cand_loop_dir)]
+
+    # 2) POSIX では実際に chmod 000 の読めないディレクトリと配下パスを PATH 先頭へ置く。
+    locked_dir = tmp_path / "locked_root"
+    locked_nested = locked_dir / ".local" / "bin"
+    locked_nested.mkdir(parents=True)
+    if sys.platform != "win32":
+        locked_dir.chmod(0o000)
+        poisoned_entries.extend([str(locked_dir), str(locked_nested)])
+    try:
+        monkeypatch.setenv("PATH", os.pathsep.join([*poisoned_entries, original_path]))
+        resolved = _resolve_git_executable(repo)
+        assert resolved is not None
+        assert cli.main(["check", "--base", base, "--head", base, "--lang", "en"]) == 0
+        captured = capsys.readouterr()
+        assert "Result: PASSED" in captured.out
+    finally:
+        if sys.platform != "win32":
+            locked_dir.chmod(0o700)
+
+    # 3) Python 3.14 / Windows でも同じ例外経路（PermissionError・RuntimeError）を確実に検証する。
+    sim_locked = tmp_path / "sim_locked"
+    sim_loop = tmp_path / "sim_loop"
+    valid_bin = tmp_path / "valid_bin"
+    sim_locked.mkdir()
+    sim_loop.mkdir()
+    valid_bin.mkdir()
+    valid_git = _make_stub_git(valid_bin)
+
+    real_is_file = Path.is_file
+    real_resolve = Path.resolve
+
+    def flaky_is_file(self: Path) -> bool:
+        if self.parent == sim_locked:
+            raise PermissionError("permission denied")
+        return real_is_file(self)
+
+    def flaky_resolve(self: Path, strict: bool = False) -> Path:
+        if self == sim_loop:
+            raise RuntimeError("Symlink loop")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+    found = _resolve_git_executable(
+        repo,
+        env={
+            "PATH": os.pathsep.join([str(sim_locked), str(sim_loop), str(valid_bin)]),
+            "GIT_CEILING_DIRECTORIES": str(tmp_path),
+        },
+    )
+    assert found is not None
+    assert Path(found).resolve() == valid_git.resolve()
+
+
+def test_resolve_git_case_insensitive_exclusion(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-3: 大文字小文字を区別しない FS で表記揺れの PATH があってもリポジトリ・cwd を除外する。"""
+    repo_bin = repo / "bin"
+    repo_bin.mkdir()
+    _make_stub_git(repo_bin)
+
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    _make_stub_git(other_cwd)
+
+    safe_bin = tmp_path / "safe_bin"
+    safe_bin.mkdir()
+    safe_git = _make_stub_git(safe_bin)
+    ceilings = str(tmp_path)
+
+    # macOS（APFS）や Windows（NTFS）など大文字小文字を区別しない FS では実パス表記違いを検証する。
+    repo_upper = repo.with_name(repo.name.upper())
+    cwd_upper = other_cwd.with_name(other_cwd.name.upper())
+    if repo_upper.exists() and os.path.samefile(repo_upper, repo):
+        monkeypatch.chdir(other_cwd)
+        assert (
+            _resolve_git_executable(
+                repo,
+                env={
+                    "PATH": os.pathsep.join([str(repo_upper / "bin"), str(cwd_upper)]),
+                    "GIT_CEILING_DIRECTORIES": ceilings,
+                },
+            )
+            is None
+        )
+        found = _resolve_git_executable(
+            repo,
+            env={
+                "PATH": os.pathsep.join([str(repo_upper / "bin"), str(cwd_upper), str(safe_bin)]),
+                "GIT_CEILING_DIRECTORIES": ceilings,
+            },
+        )
+        assert found is not None
+        assert Path(found).resolve() == safe_git.resolve()
+
+    # Linux の ext4 など大文字小文字を区別する FS でも、samefile ベースの親比較経路を確実に検証する。
+    alias_root = tmp_path / "REPO_UPPER_SIM"
+    alias_bin = alias_root / "bin"
+    alias_bin.mkdir(parents=True)
+    _make_stub_git(alias_bin)
+    real_samefile = os.path.samefile
+    repo_resolved = repo.resolve()
+    alias_resolved = alias_root.resolve()
+
+    def sim_samefile(f1: os.PathLike[str] | str, f2: os.PathLike[str] | str) -> bool:
+        p1, p2 = Path(f1), Path(f2)
+        if {p1, p2} == {alias_resolved, repo_resolved}:
+            return True
+        return real_samefile(f1, f2)
+
+    monkeypatch.setattr(repository.os.path, "samefile", sim_samefile)
+    assert (
+        _resolve_git_executable(
+            repo,
+            env={"PATH": str(alias_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+        )
+        is None
+    )
+    assert repository._is_same_path(tmp_path / "missing_a", tmp_path / "missing_b") is False
+
+
+def test_resolve_git_rejects_relative_path_entries_exclusively(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: 相対 PATH 拒否を外した場合に確実に失敗する（他ルールでは除外されない配置で検証）。"""
+    outside_cwd = tmp_path / "outside_cwd"
+    rel_bin = outside_cwd / "bin"
+    rel_bin.mkdir(parents=True)
+    rel_git = _make_stub_git(rel_bin)
+    ceilings = str(tmp_path)
+
+    monkeypatch.chdir(outside_cwd)
+    # 絶対パスなら解決されることを確認し、相対パス拒否だけが効いていることを担保する。
+    found_abs = _resolve_git_executable(
+        repo,
+        env={"PATH": str(rel_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+    )
+    assert found_abs is not None
+    assert Path(found_abs).resolve() == rel_git.resolve()
+
+    for rel_entry in ("./bin", "bin"):
+        assert (
+            _resolve_git_executable(
+                repo,
+                env={"PATH": rel_entry, "GIT_CEILING_DIRECTORIES": ceilings},
+            )
+            is None
+        )
+
+
+def test_resolve_git_requires_executable_regular_file(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: 実行権限チェックと通常ファイル確認を外した場合に確実に失敗する。"""
+    git_name = "git.exe" if sys.platform == "win32" else "git"
+    dir_git_bin = tmp_path / "dir_git_bin"
+    (dir_git_bin / git_name).mkdir(parents=True)
+
+    nonexec_bin = tmp_path / "nonexec_bin"
+    nonexec_bin.mkdir()
+    nonexec_git = nonexec_bin / git_name
+    nonexec_git.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+    nonexec_git.chmod(0o644)
+
+    valid_bin = tmp_path / "valid_bin"
+    valid_bin.mkdir()
+    valid_git = _make_stub_git(valid_bin)
+    ceilings = str(tmp_path)
+
+    assert (
+        _resolve_git_executable(
+            repo,
+            env={"PATH": str(dir_git_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+        )
+        is None
+    )
+
+    if sys.platform != "win32":
+        assert (
+            _resolve_git_executable(
+                repo,
+                env={"PATH": str(nonexec_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+            )
+            is None
+        )
+        found = _resolve_git_executable(
+            repo,
+            env={
+                "PATH": os.pathsep.join([str(nonexec_bin), str(valid_bin)]),
+                "GIT_CEILING_DIRECTORIES": ceilings,
+            },
+        )
+        assert found is not None
+        assert Path(found).resolve() == valid_git.resolve()
+
+    # Windows でも os.access(X_OK) の拒否経路を確実に検証する。
+    real_access = os.access
+
+    def fake_access(path: os.PathLike[str] | str, mode: int) -> bool:
+        if Path(path).resolve() == nonexec_git.resolve():
+            return False
+        return real_access(path, mode)
+
+    monkeypatch.setattr(repository.os, "access", fake_access)
+    assert (
+        _resolve_git_executable(
+            repo,
+            env={"PATH": str(nonexec_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+        )
+        is None
+    )
+    found_after = _resolve_git_executable(
+        repo,
+        env={
+            "PATH": os.pathsep.join([str(nonexec_bin), str(valid_bin)]),
+            "GIT_CEILING_DIRECTORIES": ceilings,
+        },
+    )
+    assert found_after is not None
+    assert Path(found_after).resolve() == valid_git.resolve()
+
+
+def test_resolve_git_directory_exclusion_blocks_symlinks_to_outside_git(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: ディレクトリ側の除外を外した場合に確実に失敗する（外部実体へのリンク経由を検証）。"""
+    git_name = "git.exe" if sys.platform == "win32" else "git"
+    safe_bin = tmp_path / "safe_bin"
+    safe_bin.mkdir()
+    safe_git = _make_stub_git(safe_bin)
+    ceilings = str(tmp_path)
+
+    # 外部の safe_bin 自体は許可される（候補解決先の除外だけでは防げないことを先に確認）。
+    found_safe = _resolve_git_executable(
+        repo,
+        env={"PATH": str(safe_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+    )
+    assert found_safe is not None
+    assert Path(found_safe).resolve() == safe_git.resolve()
+
+    # repo 配下のディレクトリに、外部 safe_bin/git を指すシンボリックリンクを置く。
+    repo_link_bin = repo / "link_bin"
+    repo_link_bin.mkdir()
+    (repo_link_bin / git_name).symlink_to(safe_git)
+    assert (
+        _resolve_git_executable(
+            repo,
+            env={"PATH": str(repo_link_bin), "GIT_CEILING_DIRECTORIES": ceilings},
+        )
+        is None
+    )
+
+    # repo 配下のディレクトリ自体が外部 safe_bin へのシンボリックリンクであっても拒否する。
+    repo_dir_link = repo / "dir_link"
+    repo_dir_link.symlink_to(safe_bin, target_is_directory=True)
+    assert (
+        _resolve_git_executable(
+            repo,
+            env={"PATH": str(repo_dir_link), "GIT_CEILING_DIRECTORIES": ceilings},
+        )
+        is None
+    )
+
+    # cwd 直下に外部 safe_bin/git へのシンボリックリンクがある場合もディレクトリ除外で拒否する。
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    (other_cwd / git_name).symlink_to(safe_git)
+    monkeypatch.chdir(other_cwd)
+    assert (
+        _resolve_git_executable(
+            repo,
+            env={"PATH": str(other_cwd), "GIT_CEILING_DIRECTORIES": ceilings},
+        )
+        is None
+    )
+
 
 def test_resolve_taskkill_executable_uses_absolute_system32_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """taskkill.exe は常に SystemRoot\\System32\\taskkill.exe の絶対パスへ解決する。"""
+    """taskkill.exe は常にドライブ文字付きの SystemRoot\\System32\\taskkill.exe へ解決する。"""
     monkeypatch.delenv("SystemRoot", raising=False)
     monkeypatch.delenv("SYSTEMROOT", raising=False)
     assert criteria._resolve_taskkill_executable() == r"C:\Windows\System32\taskkill.exe"
@@ -264,9 +765,25 @@ def test_resolve_taskkill_executable_uses_absolute_system32_path(
     monkeypatch.setenv("SystemRoot", r"D:\WinNT")
     assert criteria._resolve_taskkill_executable() == r"D:\WinNT\System32\taskkill.exe"
 
-    # 相対パスが設定されていても CWD 乗っ取りを防ぎ既定値へ戻す。
-    monkeypatch.setenv("SystemRoot", ".")
-    assert criteria._resolve_taskkill_executable() == r"C:\Windows\System32\taskkill.exe"
+    # 相対パス・UNC・前後空白・ドライブなしのパス・親参照は既定値へ戻す（P2-6）。
+    for invalid_root in (
+        ".",
+        "Windows",
+        r"\Windows",
+        r"C:Windows",
+        r"\\attacker\share",
+        "//attacker/share",
+        r"\\?\C:\Windows",
+        r" C:\Windows",
+        r"C:\Windows ",
+        "C:\\Windows\t",
+        r"C:\Windows\..\Evil",
+        "Ä:\\Windows",
+    ):
+        monkeypatch.setenv("SystemRoot", invalid_root)
+        assert criteria._resolve_taskkill_executable() == r"C:\Windows\System32\taskkill.exe", (
+            invalid_root
+        )
 
     # stop_tree が解決済み絶対パスで呼び出すことを確認する。
     calls: list[list[str]] = []

@@ -1007,3 +1007,40 @@ def test_action_resumes_stop_commands_on_int_and_term(
     assert match is not None, stdout
     token = match.group(1)
     assert stdout.count(f"\n::{token}::\n") == 1, stdout
+
+
+@pytest.mark.parametrize(
+    ("cygpath_script", "lang", "expected_msg"),
+    [
+        ("#!/bin/sh\nexit 1\n", "en", "could not resolve the temporary directory path"),
+        ("#!/bin/sh\nexit 1\n", "ja", "一時ディレクトリのパスを変換できませんでした"),
+        ("#!/bin/sh\nexit 0\n", "en", "could not resolve the temporary directory path"),
+        ("#!/bin/sh\nexit 0\n", "ja", "一時ディレクトリのパスを変換できませんでした"),
+    ],
+)
+def test_action_cygpath_failure_or_empty_output_exits_2_with_output(
+    stale_repo: tuple[Path, dict[str, str]],
+    tmp_path: Path,
+    cygpath_script: str,
+    lang: str,
+    expected_msg: str,
+) -> None:
+    """P2-1: cygpath -w の失敗・空出力でも set -e で途中終了せず ::error:: と exit-code=2 を出力する。"""
+    root, shas = stale_repo
+    fake_bin = tmp_path / "fake_cygpath_bin"
+    fake_bin.mkdir()
+    fake_cygpath = fake_bin / "cygpath"
+    fake_cygpath.write_text(cygpath_script, encoding="utf-8", newline="\n")
+    fake_cygpath.chmod(0o755)
+
+    good_event = ("pull_request", shas["main"], shas["pr_good"])
+    code, outputs, _, out, _ = run_action(
+        root,
+        tmp_path,
+        good_event,
+        extra_env={"PATH": os.pathsep.join([str(fake_bin), os.environ["PATH"]])},
+        lang=lang,
+    )
+    assert code == 2, out
+    assert outputs == {"exit-code": "2", "sarif-path": ""}
+    assert f"::error title=agent-change-verifier::{expected_msg}" in out

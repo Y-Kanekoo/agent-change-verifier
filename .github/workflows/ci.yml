@@ -117,7 +117,7 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: uv run --locked pytest tests/api --no-cov -ra
-      - name: Windows B12 実機検証（検査対象内の偽 git.exe を起動しないこと）
+      - name: Windows B12 実機検証（ルート・サブディレクトリ・.cmd 迂回を含め偽 git を起動しないこと）
         if: runner.os == 'Windows'
         env:
           PYTHONUTF8: "1"
@@ -132,6 +132,8 @@ jobs:
               repo.mkdir()
               subprocess.run(["git", "init", "-q", str(repo)], check=True)
               (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+              (repo / "tests").mkdir()
+              (repo / "tests" / "test_a.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
               subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
               subprocess.run(
                   [
@@ -145,7 +147,16 @@ jobs:
               hostname_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "hostname.exe"
               shutil.copyfile(hostname_exe, repo / "git.exe")
 
-              # 呼び出し元プロセスの CWD が repo のとき、素の ["git"] は Windows では repo/git.exe を起動する。
+              # リポジトリ外のディレクトリに git.cmd だけを置き、.cmd ラッパーを選ばないこと（P2-2）も検証する。
+              cmd_marker = Path(tmp) / "cmd_pwned.txt"
+              cmd_only_bin = Path(tmp) / "cmd_only_bin"
+              cmd_only_bin.mkdir()
+              (cmd_only_bin / "git.cmd").write_text(
+                  f'@echo off\r\necho pwned > "{cmd_marker}"\r\nexit /b 99\r\n',
+                  encoding="utf-8",
+              )
+
+              # 1) ルート実行: CWD が repo のとき、素の ["git"] は repo/git.exe を起動する。
               os.chdir(repo)
               try:
                   raw = subprocess.run(["git"], capture_output=True, text=True, check=False)
@@ -155,9 +166,9 @@ jobs:
                       raw.stderr,
                   )
 
-                  # acv は CWD が repo で PATH に . や repo が含まれていても偽 git.exe を起動せず正常終了する。
+                  # acv は CWD が repo で PATH に .・repo・git.cmd 専用ディレクトリがあっても本物の git.exe を使う。
                   (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
-                  env = {**os.environ, "PATH": f".;{repo};{os.environ.get('PATH', '')}"}
+                  env = {**os.environ, "PATH": f".;{repo};{cmd_only_bin};{os.environ.get('PATH', '')}"}
                   for extra in (["--head", "HEAD"], []):
                       proc = subprocess.run(
                           [
@@ -172,6 +183,57 @@ jobs:
                       )
                       assert proc.returncode == 0, (extra, proc.returncode, proc.stdout, proc.stderr)
                       assert "Result: PASSED" in proc.stdout, (extra, proc.stdout)
+                  assert not cmd_marker.exists()
+
+                  # 2) サブディレクトリ実行（P1-1）: packages/a で実行し、node_modules/.bin/git.exe を PATH 先頭へ置く。
+                  sub = repo / "packages" / "a"
+                  sub.mkdir(parents=True)
+                  node_bin = repo / "node_modules" / ".bin"
+                  node_bin.mkdir(parents=True)
+                  shutil.copyfile(hostname_exe, node_bin / "git.exe")
+
+                  sub_env = {
+                      **os.environ,
+                      "PATH": f".;{node_bin};{cmd_only_bin};{os.environ.get('PATH', '')}",
+                  }
+                  os.chdir(sub)
+                  # Windows の CreateProcessW は親の PATH でコマンドを探すため、sub_env を継承した子プロセスで乗っ取りを再現する。
+                  raw_sub = subprocess.run(
+                      [
+                          sys.executable,
+                          "-c",
+                          "import subprocess, sys; r = subprocess.run(['git'], capture_output=True, text=True); "
+                          "sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)",
+                      ],
+                      cwd=sub,
+                      env=sub_env,
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert raw_sub.returncode == 0 and raw_sub.stdout.strip().lower() == socket.gethostname().lower(), (
+                      raw_sub.returncode,
+                      raw_sub.stdout,
+                      raw_sub.stderr,
+                  )
+
+                  # テストを削除した状態でサブディレクトリから検査すると、偽 git.exe を避け FAILED（rc=1）を返す。
+                  (repo / "tests" / "test_a.py").unlink()
+                  sub_proc = subprocess.run(
+                      [
+                          sys.executable, "-m", "agent_change_verifier",
+                          "check", "--base", "HEAD", "--lang", "en",
+                      ],
+                      cwd=sub,
+                      env=sub_env,
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert sub_proc.returncode == 1, (sub_proc.returncode, sub_proc.stdout, sub_proc.stderr)
+                  assert "Result: FAILED" in sub_proc.stdout, sub_proc.stdout
+                  assert "TEST_FILE_DELETED" in sub_proc.stdout, sub_proc.stdout
+                  assert not cmd_marker.exists()
               finally:
                   os.chdir(prev)
           PY

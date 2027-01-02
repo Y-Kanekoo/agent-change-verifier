@@ -28,6 +28,8 @@ class VerificationError(Exception):
 
 
 BAD_GIT = ERRORS["bad_git"].ja
+GIT_NOT_FOUND = ERRORS["git_not_found"].ja
+_NO_SAFE_GIT_STDERR = ERRORS["git_not_found"].en.encode("ascii")
 SHALLOW_HINT = ERRORS["shallow_hint"].ja
 NO_BASE = ERRORS["no_base"].ja
 NO_BASE_SHALLOW = ERRORS["no_base_shallow"].ja
@@ -43,8 +45,32 @@ SYMLINK = "120000"
 def _safe_resolve(path: Path) -> Path | None:
     try:
         return path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
+        # Python 3.11/3.12 はシンボリックリンクのループで RuntimeError を送出する。
         return None
+
+
+def _is_executable(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        # Python 3.13 以前は、読めないディレクトリ配下の is_file() が PermissionError を送出する。
+        return False
+
+
+def _is_same_path(left: Path, right: Path) -> bool:
+    if left == right:
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _is_within_dir(target: Path, root: Path) -> bool:
+    if target.is_relative_to(root):
+        return True
+    return any(_is_same_path(ancestor, root) for ancestor in (target, *target.parents))
 
 
 def _env_value(env: Mapping[str, str] | None, name: str) -> str:
@@ -59,12 +85,37 @@ def _env_value(env: Mapping[str, str] | None, name: str) -> str:
     return env.get(name, "")
 
 
-def _git_candidates(env: Mapping[str, str] | None) -> tuple[str, ...]:
-    if sys.platform != "win32":
-        return ("git",)
-    raw = _env_value(env, "PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-    exts = [ext.rstrip(".") for ext in raw.split(";") if ext.rstrip(".")]
-    return tuple(f"git{ext}" for ext in (exts or [".COM", ".EXE", ".BAT", ".CMD"]))
+def _ceiling_directories(env: Mapping[str, str] | None) -> tuple[Path, ...]:
+    raw = _env_value(env, "GIT_CEILING_DIRECTORIES")
+    if not raw:
+        return ()
+    ceilings: list[Path] = []
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry)
+        if not candidate.is_absolute():
+            continue
+        resolved = _safe_resolve(candidate)
+        if resolved is not None:
+            ceilings.append(resolved)
+    return tuple(ceilings)
+
+
+def _enclosing_worktree(path: Path, ceilings: tuple[Path, ...]) -> Path | None:
+    if os.path.lexists(path / ".git"):
+        return path
+    for parent in path.parents:
+        if any(_is_same_path(parent, ceiling) for ceiling in ceilings):
+            break
+        if os.path.lexists(parent / ".git"):
+            return parent
+    return None
+
+
+def _git_candidates() -> tuple[str, ...]:
+    # Windows は CreateProcess と同じ直接実行可能な git.exe のみを探し、cmd.exe 経由の .cmd/.bat を避ける。
+    return ("git.exe",) if sys.platform == "win32" else ("git",)
 
 
 def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) -> str | None:
@@ -74,20 +125,36 @@ def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) ->
         return None
     cwd_resolved = _safe_resolve(Path.cwd())
     repo_resolved = _safe_resolve(repo)
-    repo_is_git = repo_resolved is not None and (repo_resolved / ".git").exists()
+    ceilings = _ceiling_directories(env)
+
+    excluded_exact: list[Path] = []
+    for exact in (cwd_resolved, repo_resolved):
+        if exact is not None and exact not in excluded_exact:
+            excluded_exact.append(exact)
+
+    excluded_trees: list[Path] = []
+    for exact in excluded_exact:
+        root = _enclosing_worktree(exact, ceilings)
+        if root is not None and root not in excluded_trees:
+            excluded_trees.append(root)
+    for var in ("GIT_DIR", "GIT_WORK_TREE"):
+        raw_git_path = _env_value(env, var)
+        if not raw_git_path:
+            continue
+        git_path = Path(raw_git_path)
+        if not git_path.is_absolute():
+            git_path = (repo_resolved or repo) / git_path
+        resolved_git_path = _safe_resolve(git_path)
+        if resolved_git_path is not None and resolved_git_path not in excluded_trees:
+            excluded_trees.append(resolved_git_path)
 
     def is_excluded(target: Path) -> bool:
-        if cwd_resolved is not None and target == cwd_resolved:
+        if any(_is_same_path(target, exact) for exact in excluded_exact):
             return True
-        if repo_resolved is not None:
-            if target == repo_resolved:
-                return True
-            if repo_is_git and target.is_relative_to(repo_resolved):
-                return True
-        return False
+        return any(_is_within_dir(target, tree) for tree in excluded_trees)
 
     is_win = sys.platform == "win32"
-    names = _git_candidates(env)
+    names = _git_candidates()
     seen: set[str] = set()
     for raw_entry in path_value.split(os.pathsep):
         entry = raw_entry.strip('"') if is_win else raw_entry
@@ -96,8 +163,11 @@ def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) ->
         directory = Path(entry)
         if not directory.is_absolute():
             continue
+        logical_dir = Path(os.path.abspath(directory))
         resolved_dir = _safe_resolve(directory)
         if resolved_dir is None or is_excluded(resolved_dir):
+            continue
+        if logical_dir != resolved_dir and is_excluded(logical_dir):
             continue
         norm = os.path.normcase(str(resolved_dir))
         if norm in seen:
@@ -106,7 +176,7 @@ def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) ->
         # Python 3.11 の shutil.which はディレクトリ指定時に PATHEXT を見ず、無指定時に os.curdir を挿入するため直接探す。
         for name in names:
             candidate = directory / name
-            if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            if not _is_executable(candidate):
                 continue
             resolved_candidate = _safe_resolve(candidate)
             if resolved_candidate is None or is_excluded(resolved_candidate.parent):
@@ -115,13 +185,24 @@ def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) ->
     return None
 
 
+def _is_missing_git(result: subprocess.CompletedProcess[bytes]) -> bool:
+    return (
+        result.returncode == 128
+        and isinstance(result.args, list)
+        and result.args[:1] == ["git"]
+        and result.stderr == _NO_SAFE_GIT_STDERR
+    )
+
+
 def run_git(
     root: Path, *args: str, env: dict[str, str] | None = None, data: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """Git を実行し、失敗しても例外にせず結果を返す。"""
     executable = _resolve_git_executable(root, env)
     if executable is None:
-        return subprocess.CompletedProcess(["git", "-C", str(root), *args], 128, b"", b"")
+        return subprocess.CompletedProcess(
+            ["git", "-C", str(root), *args], 128, b"", _NO_SAFE_GIT_STDERR
+        )
     command = [executable, "-C", str(root), *args]
     try:
         return subprocess.run(command, capture_output=True, check=False, env=env, input=data)
@@ -135,6 +216,8 @@ def git(
 ) -> bytes:
     result = run_git(root, *args, env=env, data=data)
     if result.returncode:
+        if _is_missing_git(result):
+            raise VerificationError(ERRORS["git_not_found"])
         raise VerificationError(ERRORS["bad_git"])
     return result.stdout
 
@@ -253,7 +336,7 @@ def read_blobs(root: Path, oids: set[str]) -> dict[str, bytes]:
         return {}
     executable = _resolve_git_executable(root)
     if executable is None:
-        raise VerificationError(ERRORS["bad_git"])
+        raise VerificationError(ERRORS["git_not_found"])
     contents: dict[str, bytes] = {}
     with tempfile.TemporaryFile() as request:
         request.write("".join(f"{oid}\n" for oid in sorted(oids)).encode("ascii"))
