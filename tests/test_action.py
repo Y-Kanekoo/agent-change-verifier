@@ -23,6 +23,21 @@ VALIDATOR = jsonschema.Draft4Validator(SCHEMA)
 TEST_BODY = "def test_{0}():\n    assert {0} == {0}\n"
 
 
+def _find_bash() -> str:
+    """Windows では CreateProcessW が System32 の WSL bash.exe を先に拾うため、Git Bash を絶対パスで返す。"""
+    if sys.platform == "win32":
+        for candidate in (
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("bash") or "bash"
+
+
+BASH = _find_bash()
+
+
 def git_run(root: Path, *args: str) -> str:
     identity = (
         "-c",
@@ -115,7 +130,7 @@ def run_action(
     }
     clean_env = {key: value for key, value in full_env.items() if value is not None}
     proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
         cwd=cwd,
         check=False,
         capture_output=True,
@@ -897,7 +912,7 @@ def test_action_exit_trap_resumes_stop_commands_on_early_abort(
         **env,
     }
     proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", aborted_script],
+        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", aborted_script],
         cwd=root,
         check=False,
         capture_output=True,
@@ -957,7 +972,7 @@ def test_action_resumes_stop_commands_on_int_and_term(
         sig_name = sig.name.removeprefix("SIG")
         signaled_script = script.replace("status=0\n", f"kill -s {sig_name} $$\nstatus=0\n", 1)
         completed = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", signaled_script],
+            [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", signaled_script],
             cwd=root,
             check=False,
             capture_output=True,
@@ -967,7 +982,7 @@ def test_action_resumes_stop_commands_on_int_and_term(
         returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
     else:
         proc = subprocess.Popen(
-            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
             cwd=root,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

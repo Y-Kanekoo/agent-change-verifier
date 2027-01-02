@@ -5,6 +5,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -943,10 +944,19 @@ def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
     git_run(repo, "switch", "-q", "topic")
 
     # 1. 実プロセスで fd 1 を閉じた実行（>&-）: 合格は 0、不合格は 1（2 にならない）
+    bash = shutil.which("bash") or "bash"
+    if sys.platform == "win32":
+        for candidate in (
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+        ):
+            if candidate.is_file():
+                bash = str(candidate)
+                break
     py = json.dumps(sys.executable)
     ok_proc = subprocess.run(
         [
-            "bash",
+            bash,
             "-c",
             f"{py} -m agent_change_verifier check --base {base} --head {good_head} >&-",
         ],
@@ -959,7 +969,7 @@ def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
 
     fail_proc = subprocess.run(
         [
-            "bash",
+            bash,
             "-c",
             f"{py} -m agent_change_verifier check --base {base} --head {bad_head} >&-",
         ],
@@ -973,7 +983,7 @@ def test_closed_stdout_stderr_and_broken_pipe_preserve_exit_code(
     # 2. fd 2 を閉じた実行（2>&-）: stderr 向けの案内が stdout へ漏れ出ない
     no_err_proc = subprocess.run(
         [
-            "bash",
+            bash,
             "-c",
             f"{py} -m agent_change_verifier check --base main --head {good_head} --lang en 2>&-",
         ],
