@@ -220,14 +220,31 @@ def test_missing_safe_git_never_falls_back_to_bare_git(
 
 
 def test_resolve_git_env_override_and_safe_resolve_oserror(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """env 引数の PATH（Windows の大小文字違いを含む）と _safe_resolve の例外を扱う。"""
+    """env 引数の PATH/PATHEXT（Windows の大小文字違いを含む）と _safe_resolve の例外を扱う。"""
     assert _resolve_git_executable(repo, env={"PATH": ""}) is None
 
-    monkeypatch.setattr(repository.sys, "platform", "win32")
-    assert _resolve_git_executable(repo, env={"Path": ""}) is None
-    assert _resolve_git_executable(repo, env={"OTHER": "1"}) is None
+    win_bin = tmp_path / "win_git_bin"
+    win_bin.mkdir()
+    fake_exe = win_bin / "git.exe"
+    fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+    fake_exe.chmod(0o755)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository.sys, "platform", "win32")
+        assert _resolve_git_executable(repo, env={"Path": ""}) is None
+        assert _resolve_git_executable(repo, env={"OTHER": "1"}) is None
+        assert repository._git_candidates({"pathext": ".exe;.cmd"}) == ("git.exe", "git.cmd")
+        assert repository._git_candidates({"PATHEXT": ""}) == (
+            "git.COM",
+            "git.EXE",
+            "git.BAT",
+            "git.CMD",
+        )
+        found = _resolve_git_executable(repo, env={"Path": f'"{win_bin}"', "PATHEXT": ".exe"})
+        assert found is not None
+        assert Path(found).resolve() == fake_exe.resolve()
 
     def fail_resolve(self: Path, strict: bool = False) -> Path:
         raise OSError("cannot resolve")

@@ -455,10 +455,10 @@ def test_action_fork_pr_rejects_symlink_and_parent_symlink_escapes(
     outside_dir = tmp_path / "outside_examples"
     outside_dir.mkdir()
     outside_criteria = outside_dir / "criteria.toml"
+    write_marker = f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"
     outside_criteria.write_text(
         f'[[criteria]]\nid = "c"\ndescription = "d"\nkind = "command"\n'
-        f'command = [{json.dumps(sys.executable)}, "-c", '
-        f"\"from pathlib import Path; Path({str(marker)!r}).write_text('ran')\"]\n",
+        f'command = [{json.dumps(sys.executable)}, "-c", {json.dumps(write_marker)}]\n',
         encoding="utf-8",
     )
     inside = root / "in_repo.toml"

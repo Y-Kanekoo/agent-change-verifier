@@ -124,6 +124,8 @@ runs:
         fi
         tmp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
         if [ ! -d "$tmp_dir" ]; then reject "the temporary directory does not exist" "一時ディレクトリがありません"; fi
+        # Windows の Git Bash（MSYS2）は TMPDIR を /c/... へ変換するため、Windows パスへ戻す。
+        if [ "$code" -eq 0 ] && command -v cygpath >/dev/null 2>&1; then tmp_dir="$(cygpath -w "$tmp_dir")"; fi
         base="${ACV_BASE:-$ACV_EVENT_BASE}"
         head="${ACV_HEAD:-$ACV_EVENT_HEAD}"
         # base.sha は、PR が取り込んだ最新の main より古い場合がある。ブランチの先端があれば優先する。

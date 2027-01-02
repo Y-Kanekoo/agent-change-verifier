@@ -47,20 +47,29 @@ def _safe_resolve(path: Path) -> Path | None:
         return None
 
 
-def _path_env_value(env: Mapping[str, str] | None) -> str:
+def _env_value(env: Mapping[str, str] | None, name: str) -> str:
     if env is None:
-        return os.environ.get("PATH", "")
+        return os.environ.get(name, "")
     if sys.platform == "win32":
+        target = name.upper()
         for key, value in env.items():
-            if key.upper() == "PATH":
+            if key.upper() == target:
                 return value
         return ""
-    return env.get("PATH", "")
+    return env.get(name, "")
+
+
+def _git_candidates(env: Mapping[str, str] | None) -> tuple[str, ...]:
+    if sys.platform != "win32":
+        return ("git",)
+    raw = _env_value(env, "PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    exts = [ext.rstrip(".") for ext in raw.split(";") if ext.rstrip(".")]
+    return tuple(f"git{ext}" for ext in (exts or [".COM", ".EXE", ".BAT", ".CMD"]))
 
 
 def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) -> str | None:
     """PATH の絶対ディレクトリから、cwd と検査対象リポジトリを除いて git を解決する。"""
-    path_value = _path_env_value(env)
+    path_value = _env_value(env, "PATH")
     if not path_value:
         return None
     cwd_resolved = _safe_resolve(Path.cwd())
@@ -78,6 +87,7 @@ def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) ->
         return False
 
     is_win = sys.platform == "win32"
+    names = _git_candidates(env)
     seen: set[str] = set()
     for raw_entry in path_value.split(os.pathsep):
         entry = raw_entry.strip('"') if is_win else raw_entry
@@ -93,14 +103,15 @@ def _resolve_git_executable(repo: Path, env: Mapping[str, str] | None = None) ->
         if norm in seen:
             continue
         seen.add(norm)
-        # ディレクトリ付きで shutil.which を呼ぶことで、Windows の os.curdir 自動挿入を回避する。
-        candidate = shutil.which(str(directory / "git"))
-        if candidate is None:
-            continue
-        resolved_candidate = _safe_resolve(Path(candidate))
-        if resolved_candidate is None or is_excluded(resolved_candidate.parent):
-            continue
-        return str(Path(candidate).absolute())
+        # Python 3.11 の shutil.which はディレクトリ指定時に PATHEXT を見ず、無指定時に os.curdir を挿入するため直接探す。
+        for name in names:
+            candidate = directory / name
+            if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+                continue
+            resolved_candidate = _safe_resolve(candidate)
+            if resolved_candidate is None or is_excluded(resolved_candidate.parent):
+                continue
+            return str(candidate.absolute())
     return None
 
 
